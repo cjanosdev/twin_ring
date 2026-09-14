@@ -20,6 +20,12 @@ pub struct ExperimentSettings {
     pub recovery: RecoveryCriteria,
     /// Total distinct keys. Preloaded into Cassandra by the `preload` binary.
     pub key_space: u32,
+    /// Zipf exponent for the regular hot-key distribution. Higher values
+    /// concentrate traffic into fewer keys and make a warmed-cache steady state
+    /// measurable rather than an accidental property of the generator.
+    pub zipf_exponent: f64,
+    /// Minimum aggregate cache hit rate in the regular baseline.
+    pub min_baseline_hit_rate: f64,
     /// Requests offered per second at regular load across the whole cluster.
     pub regular_rps: usize,
 
@@ -40,6 +46,9 @@ pub struct ExperimentSettings {
     pub overload_rps: usize,
     pub overload_step_rps: usize,
     pub overload_step_secs: u64,
+    /// Rotates hot keys during elevated-load phases while keeping every key in
+    /// the preloaded key space. Zero preserves the same working set.
+    pub fault_key_offset: u32,
 
     // ── Observation ───────────────────────────────────────────────────────────
     pub observe_secs: u64,
@@ -109,6 +118,8 @@ impl ExperimentSettings {
                 consecutive_windows: setting(&read, "TR_RECOVERY_CONSECUTIVE_WINDOWS", 3usize)?,
             },
             key_space: setting(&read, "TR_KEY_SPACE", 100_000u32)?,
+            zipf_exponent: setting(&read, "TR_ZIPF_EXPONENT", 1.40f64)?,
+            min_baseline_hit_rate: setting(&read, "TR_MIN_BASELINE_HIT_RATE", 0.90f64)?,
             regular_rps: setting(&read, "TR_REGULAR_RPS", 7_000usize)?,
             warmup_secs: setting(&read, "TR_WARMUP_SECS", 90u64)?,
             warmup_start_rps: setting(&read, "TR_WARMUP_START_RPS", 1_000usize)?,
@@ -130,6 +141,7 @@ impl ExperimentSettings {
                 "TR_FAULT_RAMP_STEP_SECS",
                 3u64,
             )?,
+            fault_key_offset: setting(&read, "TR_FAULT_KEY_OFFSET", 0u32)?,
             observe_secs: setting(&read, "TR_OBSERVE_SECS", 180u64)?,
             poll_interval_secs: setting(&read, "TR_POLL_INTERVAL_SECS", 5u64)?,
             request_timeout_ms: setting(&read, "TR_REQUEST_TIMEOUT_MS", 500u64)?,
@@ -195,6 +207,19 @@ impl ExperimentSettings {
             "TR_RECOVERY_LATENCY_FLOOR_US must be positive"
         );
         ensure!(self.key_space > 0, "TR_KEY_SPACE must be greater than zero");
+        ensure!(
+            self.zipf_exponent.is_finite() && self.zipf_exponent > 1.0,
+            "TR_ZIPF_EXPONENT must be finite and greater than 1"
+        );
+        ensure!(
+            self.min_baseline_hit_rate.is_finite()
+                && (0.0..=1.0).contains(&self.min_baseline_hit_rate),
+            "TR_MIN_BASELINE_HIT_RATE must be a finite fraction between 0 and 1"
+        );
+        ensure!(
+            self.fault_key_offset < self.key_space,
+            "TR_FAULT_KEY_OFFSET must be smaller than TR_KEY_SPACE"
+        );
         ensure!(
             self.regular_rps > 0,
             "TR_REGULAR_RPS must be greater than zero"

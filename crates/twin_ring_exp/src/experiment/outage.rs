@@ -73,6 +73,10 @@ pub struct OutageEvents {
     pub restart_requested_ms: Option<u128>,
     pub restart_acknowledged_ms: Option<u128>,
     pub ready_ms: Option<u128>,
+    /// A restart can succeed at Docker level while the node remains unable to
+    /// serve HTTP. Keep that result as experiment evidence rather than losing
+    /// the completed observation to an orchestration error.
+    pub readiness_error: Option<String>,
 }
 
 pub(super) struct NodeOutage<C> {
@@ -102,6 +106,10 @@ impl<C: NodeControl> NodeOutage<C> {
         self.events.restart_requested_ms = Some(unix_ms());
         self.control.start().await?;
         self.events.restart_acknowledged_ms = Some(unix_ms());
+        // The Docker start command succeeded, so no cleanup action can make a
+        // stopped process more restored. Readiness is evaluated separately as
+        // part of the recovery evidence.
+        self.needs_restore = false;
         Ok(())
     }
     pub async fn confirm_ready(&mut self) -> Result<()> {
@@ -109,6 +117,28 @@ impl<C: NodeControl> NodeOutage<C> {
         self.events.ready_ms = Some(unix_ms());
         self.needs_restore = false;
         Ok(())
+    }
+
+    /// Retry readiness checks throughout the observation period. A node that
+    /// remains running but cannot serve its strategy endpoint is the outcome
+    /// being measured, not a reason to discard the run.
+    pub async fn confirm_ready_during(&mut self, duration: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            match self.control.ready().await {
+                Ok(()) => {
+                    self.events.ready_ms = Some(unix_ms());
+                    return Ok(());
+                }
+                Err(error) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        self.events.readiness_error = Some(error.to_string());
+                        return Err(error);
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
     }
     pub async fn finish(&mut self, result: Result<()>) -> Result<()> {
         let restoration = if self.needs_restore {

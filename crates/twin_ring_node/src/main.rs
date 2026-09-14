@@ -1,13 +1,13 @@
-use actix_web::{web, App, HttpResponse, HttpServer, Responder};
+use actix_web::{App, HttpResponse, HttpServer, Responder, web};
 use anyhow::Result;
 use clap::Parser;
 use scylla::execution_profile::ExecutionProfile;
 use scylla::{Session, SessionBuilder};
 use serde_json::json;
 use std::env;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use twin_ring_core::{
     CacheBackend, CombinedCache, CombinedLookup, CsvLogger, DualRing, DualRingCache, LeaseLookup,
@@ -33,8 +33,10 @@ struct Args {
     #[arg(long, default_value_t = 35_000)]
     max_entries: usize,
 
-    #[arg(long, default_value = "cache_metrics.csv")]
-    log: String,
+    /// Optional per-cache-operation CSV log. Omit this during experiments: it
+    /// synchronously flushes every cache get and put and changes the workload.
+    #[arg(long)]
+    log: Option<String>,
 
     /// Cache backend strategy: lru | dual-ring | ttl-tiered | leased
     #[arg(long, default_value = "lru")]
@@ -89,6 +91,10 @@ pub struct NodeStats {
     /// When this number spikes it means Cassandra is the bottleneck —
     /// this is the key signal for the metastable feedback loop.
     db_errors: AtomicU64,
+    /// Values successfully installed in the cache after a Cassandra read.
+    /// This is intentionally distinct from `db_hits`: a leased fill may lose
+    /// its lease before it can populate the cache.
+    cache_fills: AtomicU64,
 
     // ---- Latency samples ----
     /// Full request latency for every GET (µs). For hits this is ~sub-ms.
@@ -111,6 +117,7 @@ impl NodeStats {
             db_hits: AtomicU64::new(0),
             db_not_found: AtomicU64::new(0),
             db_errors: AtomicU64::new(0),
+            cache_fills: AtomicU64::new(0),
             cache_latencies_us: Mutex::new(Vec::new()),
             db_latencies_us: Mutex::new(Vec::new()),
         }
@@ -154,6 +161,10 @@ impl NodeStats {
         self.db_latencies_us.lock().unwrap().push(db_us);
     }
 
+    fn record_cache_fill(&self) {
+        self.cache_fills.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Mark a `/backup` request that missed L2 before its Cassandra result is recorded.
     fn record_backup_miss(&self) {
         self.backup_misses.fetch_add(1, Ordering::Relaxed);
@@ -186,6 +197,7 @@ impl NodeStats {
         let db_hits = self.db_hits.swap(0, Ordering::Relaxed);
         let db_not_found = self.db_not_found.swap(0, Ordering::Relaxed);
         let db_errors = self.db_errors.swap(0, Ordering::Relaxed);
+        let cache_fills = self.cache_fills.swap(0, Ordering::Relaxed);
 
         // Drain the latency vecs — no copying, just a pointer swap
         let cache_lats = std::mem::take(&mut *self.cache_latencies_us.lock().unwrap());
@@ -201,6 +213,7 @@ impl NodeStats {
             "db_hits":      db_hits,
             "db_not_found": db_not_found,
             "db_errors":    db_errors,
+            "cache_fills": cache_fills,
             "cache_p50_us": percentile(&cache_lats, 0.50),
             "cache_p99_us": percentile(&cache_lats, 0.99),
             "db_p50_us":    percentile(&db_lats, 0.50),
@@ -287,13 +300,19 @@ async fn strategy(cache_strategy: web::Data<Arc<String>>) -> impl Responder {
 ///
 /// Poll this every N seconds from an experiment binary to get a clean
 /// time-series of cache and DB performance.
-async fn stats(
-    node_stats: web::Data<Arc<NodeStats>>,
-    cache: web::Data<Arc<dyn CacheBackend>>,
-) -> impl Responder {
-    let mut snap = node_stats.snapshot_and_reset();
-    snap["live_entries"] = serde_json::json!(cache.live_len());
-    HttpResponse::Ok().json(snap)
+async fn stats(node_stats: web::Data<Arc<NodeStats>>) -> impl Responder {
+    // Keep this endpoint independent of the cache mutex. In particular, LRU's
+    // live_len() scans the cache while holding that mutex; including it here
+    // turns an overloaded metrics probe into an additional source of blocking.
+    // Cache size is diagnostic only and is deliberately omitted from benchmark
+    // windows rather than reported as a misleading zero.
+    HttpResponse::Ok().json(node_stats.snapshot_and_reset())
+}
+
+/// Clear one node's cache for the explicitly labeled cache-flush experiment.
+async fn flush(cache: web::Data<Arc<dyn CacheBackend>>) -> impl Responder {
+    let cleared = cache.clear();
+    HttpResponse::Ok().json(serde_json::json!({ "cleared_entries": cleared }))
 }
 
 /// Serve a request through the explicit leased-cache state machine.
@@ -325,6 +344,7 @@ async fn get_leased(
                         db_start.elapsed().as_micros(),
                     );
                     if cache.complete_fill(&lease, value.clone()) {
+                        node_stats.record_cache_fill();
                         HttpResponse::Ok().body(value)
                     } else {
                         HttpResponse::ServiceUnavailable().body("cache fill lease expired")
@@ -376,6 +396,7 @@ async fn get_combined(
                         db_start.elapsed().as_micros(),
                     );
                     if cache.complete_fill(&lease, value.clone()) {
+                        node_stats.record_cache_fill();
                         HttpResponse::Ok().body(value)
                     } else {
                         HttpResponse::ServiceUnavailable().body("cache fill lease expired")
@@ -446,6 +467,7 @@ async fn get(
                 db_start.elapsed().as_micros(),
             );
             cache.put(key.to_string(), val.clone());
+            node_stats.record_cache_fill();
             HttpResponse::Ok().body(val)
         }
         DbResult::Miss => {
@@ -510,6 +532,7 @@ async fn get_backup(
                 db_start.elapsed().as_micros(),
             );
             cache.put(key.to_string(), value.clone());
+            node_stats.record_cache_fill();
             HttpResponse::Ok().body(value)
         }
         DbResult::Miss => {
@@ -674,7 +697,7 @@ async fn main() -> Result<()> {
     );
     println!("✅ Cassandra connected");
 
-    let logger = CsvLogger::new(&args.log);
+    let logger = args.log.as_deref().map(CsvLogger::new);
 
     // Build the cache backend.
     // For dual-ring and combined we keep typed Arcs so the /replicate handler
@@ -694,7 +717,7 @@ async fn main() -> Result<()> {
             Arc::new(LruCache::new(
                 Duration::from_secs(args.ttl),
                 args.max_entries,
-                Some(logger),
+                logger,
             ))
         }
         "dual-ring" => {
@@ -759,8 +782,14 @@ async fn main() -> Result<()> {
             c
         }
         "combined" => {
-            let server_index = env::var("NODE_INDEX").expect("combined requires NODE_INDEX").parse().expect("NODE_INDEX must be an integer");
-            let server_count: usize = env::var("CLUSTER_SIZE").unwrap_or_else(|_| "3".into()).parse().expect("CLUSTER_SIZE must be an integer");
+            let server_index = env::var("NODE_INDEX")
+                .expect("combined requires NODE_INDEX")
+                .parse()
+                .expect("NODE_INDEX must be an integer");
+            let server_count: usize = env::var("CLUSTER_SIZE")
+                .unwrap_or_else(|_| "3".into())
+                .parse()
+                .expect("CLUSTER_SIZE must be an integer");
             let c = Arc::new(CombinedCache::new(
                 Duration::from_secs(args.ttl),
                 args.max_entries,
@@ -808,6 +837,7 @@ async fn main() -> Result<()> {
             .route("/", web::get().to(hello))
             .route("/strategy", web::get().to(strategy))
             .route("/stats", web::get().to(stats))
+            .route("/flush", web::post().to(flush))
             .route("/get/{key}", web::get().to(get))
             .route("/backup/{key}", web::get().to(get_backup))
             .route("/put/{key}", web::post().to(put))

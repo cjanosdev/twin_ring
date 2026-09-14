@@ -628,6 +628,15 @@ impl CacheBackend for DualRingCache {
     fn evict_expired(&self) {
         self.inner.lock().unwrap().evict_expired();
     }
+
+    fn clear(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let count = inner.main_map.len();
+        inner.main_map.clear();
+        inner.main_order.clear();
+        inner.hot_store = HotStore::default();
+        count
+    }
 }
 
 #[cfg(test)]

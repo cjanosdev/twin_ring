@@ -377,11 +377,13 @@ struct KeyGenerator {
 }
 
 impl KeyGenerator {
-    fn new(key_space: u32) -> Self {
+    fn new(key_space: u32, zipf_exponent: f64) -> Self {
         Self {
             rng: ChaCha8Rng::seed_from_u64(0),
             zipfs: (0..NUM_COHORTS)
-                .map(|cohort| Zipf::new(key_space as f64, 1.00 + cohort as f64 * 0.005).unwrap())
+                .map(|cohort| {
+                    Zipf::new(key_space as f64, zipf_exponent + cohort as f64 * 0.005).unwrap()
+                })
                 .collect(),
             next_cohort: 0,
             key_space,
@@ -389,12 +391,12 @@ impl KeyGenerator {
         }
     }
 
-    fn next(&mut self) -> String {
+    fn next(&mut self, key_offset: u32) -> String {
         let cohort = self.next_cohort;
         self.next_cohort = (self.next_cohort + 1) % NUM_COHORTS;
         let base = (cohort as u32 * self.step) % self.key_space;
         let raw = (self.zipfs[cohort].sample(&mut self.rng) as u32).saturating_sub(1);
-        format!("key{}", (raw + base) % self.key_space)
+        format!("key{}", (raw + base + key_offset) % self.key_space)
     }
 }
 
@@ -406,12 +408,15 @@ pub fn spawn_scheduler(
     target_rps: Arc<AtomicUsize>,
     max_in_flight: usize,
     key_space: u32,
+    zipf_exponent: f64,
+    fault_key_offset: u32,
+    phase_rx: tokio::sync::watch::Receiver<String>,
     stats: Arc<WorkloadStats>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(max_in_flight));
         let mut reads = JoinSet::new();
-        let mut keys = KeyGenerator::new(key_space);
+        let mut keys = KeyGenerator::new(key_space, zipf_exponent);
         let mut pacer = ArrivalPacer::default();
         let mut tick = tokio::time::interval(SCHEDULER_TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -430,7 +435,11 @@ pub fn spawn_scheduler(
                     let scheduled_rate = target_rps.load(Ordering::Relaxed);
                     let due = pacer.arrivals(scheduled_rate, elapsed);
                     for _ in 0..due {
-                        let key = keys.next();
+                        let key_offset = match phase_rx.borrow().as_str() {
+                            "overload" | "stopping_node" | "node_outage" => fault_key_offset,
+                            _ => 0,
+                        };
+                        let key = keys.next(key_offset);
                         let current_ring = Arc::clone(&ring.read().unwrap());
                         let placement = current_ring.placement_for(&key);
                         drop(current_ring);

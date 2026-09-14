@@ -10,6 +10,7 @@ pub trait CacheBackend: Send + Sync {
     fn delete(&self, key: &str) -> bool;
     fn live_len(&self) -> usize;
     fn evict_expired(&self);
+    fn clear(&self) -> usize;
 
     // TODO (future): per-key quorum guard for false-positive failover prevention
     // TODO (future): bloom filter interface for learned absence hints

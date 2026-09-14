@@ -19,6 +19,21 @@ fn only_a_complete_http_200_read_is_successful() {
 }
 
 #[test]
+fn fault_key_offset_moves_each_generated_key_within_the_key_space() {
+    let mut regular = KeyGenerator::new(100_000, 1.2);
+    let mut fault = KeyGenerator::new(100_000, 1.2);
+    let regular_key = regular.next(0);
+    let fault_key = fault.next(50_000);
+
+    let regular_id = regular_key
+        .trim_start_matches("key")
+        .parse::<u32>()
+        .unwrap();
+    let fault_id = fault_key.trim_start_matches("key").parse::<u32>().unwrap();
+    assert_eq!(fault_id, (regular_id + 50_000) % 100_000);
+}
+
+#[test]
 fn fast_http_errors_do_not_inflate_successful_throughput_or_lower_success_latency() {
     let stats = WorkloadStats::new(3);
     for _ in 0..100 {

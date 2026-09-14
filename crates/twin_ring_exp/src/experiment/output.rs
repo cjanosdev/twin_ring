@@ -1,5 +1,6 @@
 //! Run reports and charts. The sidecar stores measurements and assessments so
 //! charts can display the same recovery decisions without reimplementing them.
+use super::cluster::CacheFlushNode;
 use super::outage::OutageEvents;
 use super::recovery::{RecoveryTracker, RunOutcome};
 use super::scenario::Scenario;
@@ -14,18 +15,51 @@ pub fn print_window(w: &MeasurementRound) {
     let goodput = w.client.total.successful as f64 / w.duration_secs;
     let offered = w.client.total.offered as f64 / w.duration_secs;
     let admitted = w.client.total.admitted as f64 / w.duration_secs;
+    let db_results_per_sec: f64 =
+        w.nodes.iter().map(|node| node.db_hits).sum::<u64>() as f64 / w.duration_secs;
+    let fills_per_sec: f64 =
+        w.nodes.iter().map(|node| node.cache_fills).sum::<u64>() as f64 / w.duration_secs;
+    let cassandra_pressure = w.cassandra_pressure.as_ref().map_or_else(
+        || " cassandra_pressure=unavailable".to_string(),
+        |pressure| {
+            let cpu = pressure
+                .cpu_pct
+                .map_or_else(|| "unobserved".into(), |value| format!("{value:.0}%"));
+            format!(
+                " cassandra_mem={:.0}% cassandra_cpu={cpu}",
+                pressure.memory_pct
+            )
+        },
+    );
     let latency = w
         .client
         .total
         .success_latency_p95_us
         .map_or_else(|| "unobserved".into(), |v| format!("{v}µs"));
+    let probe_detail = (!w.missing_nodes.is_empty()).then(|| {
+        w.probes
+            .iter()
+            .filter(|probe| probe.stats.outcome != crate::measurements::ProbeOutcome::Ok)
+            .map(|probe| {
+                format!(
+                    "{}:stats_{};live_{}",
+                    probe.node,
+                    probe.stats.outcome.as_str(),
+                    probe.liveness.outcome.as_str()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    });
     println!(
-        "  [{}] offered_rps={offered:.0} admitted_rps={admitted:.0} successful_rps={goodput:.0} client_p95={latency} request_errors={} shed={} in_flight={} missing_nodes={}",
+        "  [{}] offered_rps={offered:.0} admitted_rps={admitted:.0} successful_rps={goodput:.0} client_p95={latency} db_results_rps={db_results_per_sec:.0} cache_fills_rps={fills_per_sec:.0} request_errors={} shed={} in_flight={} missing_nodes={}{}{}",
         w.phase,
         w.client.total.http_errors + w.client.total.transport_errors,
         w.client.total.shed,
         w.client.in_flight,
-        w.missing_nodes.len()
+        w.missing_nodes.len(),
+        probe_detail.map_or_else(String::new, |detail| format!(" probes={detail}")),
+        cassandra_pressure,
     );
 }
 
@@ -36,6 +70,8 @@ pub struct Summary<'a> {
     pub recovery_started_ms: u128,
     pub regular_load_restored_ms: Option<u128>,
     pub outage_events: &'a OutageEvents,
+    pub cache_flush_ms: Option<u128>,
+    pub cache_flush_nodes: Option<&'a [CacheFlushNode]>,
     pub outcome: RunOutcome,
     pub measurements: &'a [MeasurementRound],
 }
@@ -47,7 +83,7 @@ pub fn write_summary(path: &Path, s: &Summary<'_>) -> Result<()> {
 }
 
 pub(super) fn summary_value(s: &Summary<'_>) -> serde_json::Value {
-    json!({
+    let mut summary = json!({
         "protocol": s.settings.scenario.protocol(),
         "scenario": s.settings.scenario,
         "recovery_evaluation": "sustained_cluster_v6",
@@ -58,9 +94,10 @@ pub(super) fn summary_value(s: &Summary<'_>) -> serde_json::Value {
         "settings": s.settings,
         "client_fallback_policy": "non_timeout_connection_errors_only_v1",
         "node_failure_injected": s.outage_events.stop_acknowledged_ms.is_some(),
-        "outage_node": (s.settings.scenario != Scenario::Overload).then_some(s.settings.outage_node),
-        "outage_secs": (s.settings.scenario != Scenario::Overload).then_some(s.settings.outage_secs),
+        "outage_node": (s.settings.scenario == Scenario::NodeOutage).then_some(s.settings.outage_node),
+        "outage_secs": (s.settings.scenario == Scenario::NodeOutage).then_some(s.settings.outage_secs),
         "outage_events": s.outage_events,
+        "cache_flush": null,
         "routing_membership_changed": false,
         "strategy": s.strategy,
         "outcome": s.outcome,
@@ -72,7 +109,7 @@ pub(super) fn summary_value(s: &Summary<'_>) -> serde_json::Value {
         "baseline_client_p95_us": s.tracker.baseline.client_p95_us,
         "baseline_hit_rate": s.tracker.baseline.hit_rate,
         "recovery_started_ms": s.recovery_started_ms,
-        "recovery_reference": if s.settings.scenario != Scenario::Overload { "restart_acknowledged" } else { "regular_load_restored" },
+        "recovery_reference": if s.settings.scenario == Scenario::NodeOutage { "restart_acknowledged" } else { "regular_load_restored" },
         "regular_load_restored_ms": s.regular_load_restored_ms,
         "regular_rps": s.settings.regular_rps,
         "overload_rps": s.settings.overload_rps,
@@ -89,7 +126,14 @@ pub(super) fn summary_value(s: &Summary<'_>) -> serde_json::Value {
         "relapse_times_ms": s.tracker.relapse_times_ms,
         "assessments": s.tracker.assessments,
         "measurements": s.measurements,
-    })
+    });
+    if let Some(requested_ms) = s.cache_flush_ms {
+        summary["cache_flush"] = json!({
+            "requested_ms": requested_ms,
+            "nodes": s.cache_flush_nodes.unwrap_or_default(),
+        });
+    }
+    summary
 }
 
 /// Flush every complete round so errors or cancellation cannot discard the

@@ -258,6 +258,7 @@ async fn run_protocol(
             .expect("settings validated ring membership"),
     );
     let (phase_tx, phase_rx) = watch::channel(Phase::Warmup.as_label().to_string());
+    let scheduler_phase_rx = phase_rx.clone();
     let (window_tx, mut window_rx) = mpsc::channel(256);
     let poller = StatsPoller::new(nodes.clone(), cfg.poll_interval_secs, workload.clone())?;
     tasks
@@ -270,6 +271,9 @@ async fn run_protocol(
         target_rps.clone(),
         cfg.max_in_flight,
         cfg.key_space,
+        cfg.zipf_exponent,
+        cfg.fault_key_offset,
+        scheduler_phase_rx,
         workload.clone(),
     ));
 
@@ -308,6 +312,12 @@ async fn run_protocol(
             cfg.regular_rps,
             cfg.baseline_offered_rps_tolerance,
         )?;
+        ensure!(
+            baseline.hit_rate >= cfg.min_baseline_hit_rate,
+            "regular-work cache hit rate was {:.2}%; minimum required is {:.2}%. Increase TR_ZIPF_EXPONENT or allow more warmup before comparing cache recovery",
+            baseline.hit_rate * 100.0,
+            cfg.min_baseline_hit_rate * 100.0,
+        );
         println!(
             "\n[{strategy}] Regular baseline: {:.0} successful reads/s; typical client p95={:.0}µs",
             baseline.successful_rps, baseline.client_p95_us
@@ -325,9 +335,33 @@ async fn run_protocol(
             cfg.baseline_offered_rps_tolerance,
         );
 
+        // Clear while the cache-node data plane is still responsive, then make
+        // the cold-cache surge part of elevated load. Waiting until a severe
+        // overload has already occupied every HTTP worker turns this fault
+        // injection into an unreliable control-plane timeout.
+        let mut cache_flush_ms = None;
+        let mut cache_flush_nodes = None;
+        if cfg.scenario == Scenario::CacheFlush {
+            println!("\n[{strategy}] CACHE FLUSH — clearing every node before elevated load");
+            let requested_ms = unix_ms();
+            let acknowledgements = cluster::flush_caches(&nodes, &preflight_client).await?;
+            let cleared_total: u64 = acknowledgements.iter().map(|node| node.cleared_entries).sum();
+            println!(
+                "   ✓ All {} nodes acknowledged the flush; cleared {cleared_total} entries",
+                acknowledgements.len()
+            );
+            cache_flush_ms = Some(requested_ms);
+            cache_flush_nodes = Some(acknowledgements);
+        }
+
+        let fault_working_set = (cfg.fault_key_offset != 0)
+            .then(|| format!("; hot-key offset {}", cfg.fault_key_offset));
         println!(
-            "\n[{strategy}] OVERLOAD {}s — {}→{} offered requests/s; all nodes stay running",
-            cfg.overload_secs, cfg.regular_rps, cfg.overload_rps
+            "\n[{strategy}] OVERLOAD {}s — {}→{} offered requests/s; all nodes stay running{}",
+            cfg.overload_secs,
+            cfg.regular_rps,
+            cfg.overload_rps,
+            fault_working_set.unwrap_or_default(),
         );
         PhaseRun::begin(overload, &target_rps, &phase_tx, &workload)
             .collect(&target_rps, &mut window_rx, |w| {
@@ -376,7 +410,7 @@ async fn run_protocol(
             .await?;
         }
         let mut regular_load_restored_ms = None;
-        if cfg.scenario != Scenario::Overload {
+        if cfg.scenario == Scenario::NodeOutage {
             regular_load_restored_ms = Some(
                 restart_at_regular_load(outage, regular, &target_rps, &phase_tx, &workload).await?,
             );
@@ -388,7 +422,7 @@ async fn run_protocol(
             .events
             .restart_acknowledged_ms
             .unwrap_or(observation.started_ms);
-        if cfg.scenario == Scenario::Overload {
+        if cfg.scenario != Scenario::NodeOutage {
             regular_load_restored_ms = Some(observation.started_ms);
         }
         tracker.begin_observation(recovery_started_ms);
@@ -401,8 +435,17 @@ async fn run_protocol(
             tracker.observe(round);
             Ok(())
         });
-        if cfg.scenario != Scenario::Overload {
-            tokio::try_join!(collect, outage.confirm_ready())?;
+        if cfg.scenario == Scenario::NodeOutage {
+            let (collect_result, readiness_result) = tokio::join!(
+                collect,
+                outage.confirm_ready_during(Duration::from_secs(cfg.observe_secs)),
+            );
+            collect_result?;
+            if let Err(error) = readiness_result {
+                println!(
+                    "   Restarted node did not become HTTP-ready during observation: {error}"
+                );
+            }
         } else {
             collect.await?;
         }
@@ -423,6 +466,8 @@ async fn run_protocol(
                 recovery_started_ms,
                 regular_load_restored_ms,
                 outage_events: &outage.events,
+                cache_flush_ms,
+                cache_flush_nodes: cache_flush_nodes.as_deref(),
                 outcome,
                 measurements: &measurements,
             },

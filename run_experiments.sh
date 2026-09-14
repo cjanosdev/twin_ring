@@ -8,7 +8,7 @@
 # Each strategy:
 #   1. Restarts the 3 cache nodes with CACHE_STRATEGY set (Cassandra untouched)
 #   2. Waits for all nodes to be healthy
-#   3. Runs the selected TR_SCENARIO (overload or node-outage); charts follow.
+#   3. Runs the selected TR_SCENARIO (overload, node-outage, or cache-flush); charts follow.
 #
 # After all strategies complete, generates a cross-strategy comparison chart.
 

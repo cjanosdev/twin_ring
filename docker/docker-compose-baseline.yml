@@ -49,7 +49,9 @@ services:
         sed -i 's/^native_transport_max_threads:.*/native_transport_max_threads: 8/' /etc/cassandra/cassandra.yaml
         exec docker-entrypoint.sh cassandra -f
     healthcheck:
-      test: ["CMD", "bash", "-lc", "cqlsh -e 'SELECT now() FROM system.local'"]
+      # Run cqlsh directly. A login shell resets PATH and hides
+      # /opt/cassandra/bin, where the official image installs cqlsh.
+      test: ["CMD", "cqlsh", "-e", "SELECT now() FROM system.local"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -73,7 +75,7 @@ services:
     build:
       context: ..
       dockerfile: ./docker/Dockerfile.twin_ring
-    command: ["/app/twin_ring_node", "--port", "8001", "--ttl", "10", "--max-entries", "25000", "--log", "cache1.csv"]
+    command: ["/app/twin_ring_node", "--port", "8001", "--ttl", "10", "--max-entries", "25000"]
     ports:
       - "8001:8001"
     environment:
@@ -86,7 +88,9 @@ services:
       CLUSTER_MEMBERS: ${CLUSTER_MEMBERS:-0,1,2}
       CLUSTER_SIZE: "3"
       PEER_URLS: "http://cache_node_2:8002,http://cache_node_3:8003"
-    mem_limit: 128m
+    # Must be large enough for the cache process, HTTP queues, and Cassandra
+    # driver to survive the fault; Cassandra remains the constrained component.
+    mem_limit: ${CACHE_NODE_MEMORY_LIMIT:-512m}
     cpus: 1.0
     depends_on:
       cassandra:
@@ -97,7 +101,7 @@ services:
     build:
       context: ..
       dockerfile: ./docker/Dockerfile.twin_ring
-    command: ["/app/twin_ring_node", "--port", "8002", "--ttl", "10", "--max-entries", "25000", "--log", "cache2.csv"]
+    command: ["/app/twin_ring_node", "--port", "8002", "--ttl", "10", "--max-entries", "25000"]
     ports:
       - "8002:8002"
     environment:
@@ -110,7 +114,7 @@ services:
       CLUSTER_MEMBERS: ${CLUSTER_MEMBERS:-0,1,2}
       CLUSTER_SIZE: "3"
       PEER_URLS: "http://cache_node_1:8001,http://cache_node_3:8003"
-    mem_limit: 128m
+    mem_limit: ${CACHE_NODE_MEMORY_LIMIT:-512m}
     cpus: 1.0
     depends_on:
       cassandra:
@@ -121,7 +125,7 @@ services:
     build:
       context: ..
       dockerfile: ./docker/Dockerfile.twin_ring
-    command: ["/app/twin_ring_node", "--port", "8003", "--ttl", "10", "--max-entries", "25000", "--log", "cache3.csv"]
+    command: ["/app/twin_ring_node", "--port", "8003", "--ttl", "10", "--max-entries", "25000"]
     ports:
       - "8003:8003"
     environment:
@@ -134,7 +138,7 @@ services:
       CLUSTER_MEMBERS: ${CLUSTER_MEMBERS:-0,1,2}
       CLUSTER_SIZE: "3"
       PEER_URLS: "http://cache_node_1:8001,http://cache_node_2:8002"
-    mem_limit: 128m
+    mem_limit: ${CACHE_NODE_MEMORY_LIMIT:-512m}
     cpus: 1.0
     depends_on:
       cassandra:

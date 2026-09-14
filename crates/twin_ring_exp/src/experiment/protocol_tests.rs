@@ -189,8 +189,12 @@ fn restoring_regular_load_marks_unfinished_overload_reads_as_prior_phase() {
 }
 
 #[test]
-fn both_scenarios_elevate_load_and_restore_the_same_regular_ceiling() {
-    for scenario in [Scenario::Overload, Scenario::NodeOutage] {
+fn every_scenario_elevates_load_and_restores_the_same_regular_ceiling() {
+    for scenario in [
+        Scenario::Overload,
+        Scenario::NodeOutage,
+        Scenario::CacheFlush,
+    ] {
         let mut cfg = settings();
         cfg.scenario = scenario;
         let [_, regular, elevated, observe] = phase_plans(&cfg);

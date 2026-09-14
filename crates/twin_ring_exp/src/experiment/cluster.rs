@@ -4,11 +4,47 @@
 //! These calls use a longer-timeout client than the load generator — a container
 //! start takes seconds, far beyond the sub-second request timeout.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use reqwest::Client;
+use serde::Serialize;
 use twin_ring_core::{DualRing, ReplicateEntry, ServerIndex};
 
 use super::topology::CONTROL_API;
+
+/// One node's acknowledgement of the cache-flush control request.
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheFlushNode {
+    pub node: String,
+    pub cleared_entries: u64,
+}
+
+/// Clear every cache independently, retaining the acknowledgement from each
+/// node as experiment evidence. A partial flush aborts the run: it is neither a
+/// whole-cluster flush nor a result we could compare honestly.
+pub async fn flush_caches(nodes: &[String], client: &Client) -> Result<Vec<CacheFlushNode>> {
+    let mut acknowledgements = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let response = client
+            .post(format!("{node}/flush"))
+            .send()
+            .await
+            .with_context(|| format!("could not send cache flush request to {node}"))?
+            .error_for_status()
+            .with_context(|| format!("cache flush request failed for {node}"))?;
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .with_context(|| format!("cache flush response from {node} was not JSON"))?;
+        let cleared_entries = body["cleared_entries"].as_u64().ok_or_else(|| {
+            anyhow::anyhow!("cache flush response from {node} omitted cleared_entries")
+        })?;
+        acknowledgements.push(CacheFlushNode {
+            node: node.clone(),
+            cleared_entries,
+        });
+    }
+    Ok(acknowledgements)
+}
 
 /// Stop a node's container. Used to inject the fault.
 pub async fn node_kill(node_id: &str, client: &Client) -> Result<()> {

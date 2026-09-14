@@ -134,6 +134,13 @@ impl LeasedInner {
         }
     }
 
+    fn clear(&mut self) -> usize {
+        let count = self.map.len();
+        self.map.clear();
+        self.order.clear();
+        count
+    }
+
     fn get(&mut self, key: &str) -> Option<String> {
         self.get_at(key, Instant::now())
     }
@@ -352,6 +359,10 @@ impl CacheBackend for LeasedCache {
 
     fn evict_expired(&self) {
         self.state.lock().unwrap().cache.evict_expired();
+    }
+
+    fn clear(&self) -> usize {
+        self.state.lock().unwrap().cache.clear()
     }
 }
 

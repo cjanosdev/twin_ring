@@ -1,6 +1,6 @@
-use scylla::{Session, SessionBuilder};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use futures::stream::{FuturesUnordered, StreamExt};
+use scylla::{Session, SessionBuilder};
 use std::sync::Arc;
 
 const CONCURRENCY: usize = 64;
@@ -11,6 +11,17 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(100_000);
+    let concurrency: usize = match std::env::var("PRELOAD_CONCURRENCY") {
+        Ok(value) => value
+            .parse()
+            .with_context(|| "PRELOAD_CONCURRENCY must be a positive whole number")?,
+        Err(std::env::VarError::NotPresent) => CONCURRENCY,
+        Err(error) => return Err(error).context("cannot read PRELOAD_CONCURRENCY"),
+    };
+    ensure!(
+        concurrency > 0,
+        "PRELOAD_CONCURRENCY must be a positive whole number"
+    );
 
     let session: Arc<Session> = Arc::new(
         SessionBuilder::new()
@@ -52,7 +63,7 @@ async fn main() -> Result<()> {
         });
 
         // Drain one completed future whenever we hit the concurrency cap
-        if in_flight.len() >= CONCURRENCY {
+        if in_flight.len() >= concurrency {
             in_flight.next().await.unwrap()?;
         }
     }

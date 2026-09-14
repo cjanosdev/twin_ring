@@ -518,6 +518,15 @@ impl CacheBackend for CombinedCache {
             .count()
     }
 
+    fn clear(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let count = inner.entries.len();
+        inner.entries.clear();
+        inner.lru_order.clear();
+        inner.hot_store = HotStore::default();
+        count
+    }
+
     fn evict_expired(&self) {
         let now = std::time::Instant::now();
         let mut inner = self.inner.lock().unwrap();

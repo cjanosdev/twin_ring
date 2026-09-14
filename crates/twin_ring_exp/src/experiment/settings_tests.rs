@@ -18,6 +18,23 @@ fn defaults_define_a_complete_fixed_rate_protocol() {
     assert_eq!(cfg.warmup_ramp_secs().unwrap(), 60);
     assert_eq!(cfg.warmup_secs, 90);
     assert_eq!(cfg.poll_secs(), 5.0);
+    assert_eq!(cfg.fault_key_offset, 0);
+    assert_eq!(cfg.zipf_exponent, 1.40);
+    assert_eq!(cfg.min_baseline_hit_rate, 0.90);
+}
+
+#[test]
+fn fault_key_offset_stays_in_the_preloaded_key_space() {
+    assert_eq!(
+        settings(&[("TR_FAULT_KEY_OFFSET", "50000")])
+            .unwrap()
+            .fault_key_offset,
+        50_000
+    );
+    let error = settings(&[("TR_FAULT_KEY_OFFSET", "100000")])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("TR_FAULT_KEY_OFFSET"), "{error}");
 }
 
 #[test]
@@ -178,6 +195,12 @@ fn recovery_thresholds_are_validated_before_starting_load() {
 #[test]
 fn scenarios_are_explicit_and_outage_settings_are_validated() {
     assert_eq!(settings(&[]).unwrap().scenario, Scenario::Overload);
+    assert_eq!(
+        settings(&[("TR_SCENARIO", "cache-flush")])
+            .unwrap()
+            .scenario,
+        Scenario::CacheFlush
+    );
     assert!(settings(&[("TR_SCENARIO", "both")]).is_err());
     let cfg = settings(&[
         ("TR_SCENARIO", "node-outage"),

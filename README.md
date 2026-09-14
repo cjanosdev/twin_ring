@@ -63,10 +63,12 @@ All five implement the same `CacheBackend` trait. Experiment binaries work over 
 
 ### Step 1 — Start the cluster
 
-**First time, or after wiping data** (runs schema init + preloads 100k keys into Cassandra):
+**First time, or after wiping data** (creates the schema and preloads 100k keys into Cassandra):
 
 ```bash
-docker compose -f docker/docker-compose-baseline.yml down -v
+docker compose -f docker/docker-compose-init.yml up --build
+# Wait for the preload service to exit successfully, then stop this stack.
+docker compose -f docker/docker-compose-init.yml down
 docker compose -f docker/docker-compose-baseline.yml up --build -d
 ```
 
@@ -76,11 +78,25 @@ docker compose -f docker/docker-compose-baseline.yml up --build -d
 docker compose -f docker/docker-compose-baseline.yml up -d
 ```
 
-Cassandra takes 60–90 seconds to start. The cache nodes and preload service wait automatically. Watch readiness with:
+Cassandra takes 60–90 seconds to start. During initialization, the schema and preload
+services wait for Cassandra automatically. Watch the preload completion with:
 
 ```bash
-docker compose -f docker/docker-compose-baseline.yml logs -f cassandra-init
+docker compose -f docker/docker-compose-init.yml logs -f preload
 # exits when schema and preload are done
+```
+
+The initialization compose intentionally gives Cassandra a larger profile by default
+(4 CPUs, 4 GB container memory, 2 GB heap) and sends up to 256 preload writes at a
+time. It does not alter the constrained Cassandra used for experiments. If Docker
+Desktop has fewer resources, lower one or both settings for initialization:
+
+```bash
+INIT_CASSANDRA_CPUS=2 \
+INIT_CASSANDRA_MEMORY_LIMIT=2g \
+INIT_CASSANDRA_HEAP_SIZE=1G \
+PRELOAD_CONCURRENCY=128 \
+docker compose -f docker/docker-compose-init.yml up --build
 ```
 
 Verify the cluster is healthy:
@@ -187,14 +203,14 @@ node charts/chart.mjs \
 
 ---
 
-### Optional: Legacy experiments
+### Cassandra capacity calibration and legacy experiments
 
 These older binaries still work and don't require the per-strategy cluster:
 
 ```bash
-# Find Cassandra's raw saturation point (no cache layer)
-cargo run -p twin_ring_exp --bin baseline_no_cache
-# → experiment_results/baseline_no_cache.json
+# Measure constrained Cassandra directly at fixed offered rates (no cache layer).
+# Writes a CSV and summary JSON under experiment_results/runs/<date>/.
+cargo run -p twin_ring_exp --bin baseline_no_cache --release
 
 # Measure the healthy cached baseline (requires baseline.json to exist first)
 cargo run -p twin_ring_exp --bin baseline
@@ -280,7 +296,7 @@ Each row = one polling window (default 5s) from one node:
 | `db_call_rate` | Cassandra queries per second — spikes when cache is cold |
 | `cache_p50_us` / `cache_p99_us` | Full request latency percentiles (µs) |
 | `db_p50_us` / `db_p99_us` | Cassandra query latency percentiles (µs) |
-| `live_entries` | Non-expired entries currently in the cache |
+| `live_entries` | Non-expired entries when available; blank in benchmark runs so `/stats` never blocks on a cache-wide size scan |
 
 ---
 
@@ -305,6 +321,9 @@ Cassandra takes 60–90 seconds. The `cassandra-init` service waits automaticall
 **Start fresh (wipe Cassandra data)**
 ```bash
 docker compose -f docker/docker-compose-baseline.yml down -v
+docker compose -f docker/docker-compose-init.yml up --build
+# After preload succeeds:
+docker compose -f docker/docker-compose-init.yml down
 docker compose -f docker/docker-compose-baseline.yml up --build -d
 ```
 
