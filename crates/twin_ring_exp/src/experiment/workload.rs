@@ -745,7 +745,7 @@ pub struct ClientSample {
 /// timeout so it scales with it (10 ms on the VMs, 50 ms in local Docker).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RunnerLagLimits {
-    /// p99 delay between a read's scheduled send time and its start.
+    /// p99 delay between a read's dispatch and its start.
     pub start_delay_p99_us: u64,
     /// Any single scheduler tick this late is a stall.
     pub tick_late_us: u64,
@@ -772,7 +772,8 @@ impl Default for RunnerLagLimits {
 /// The load generator's own health in one window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RunnerWindow {
-    /// Delay between a read's scheduled send time and when it actually started.
+    /// Delay between the scheduler tick that dispatched a read and when the
+    /// read actually started running (queueing inside the runner).
     pub start_delay_p99_us: Option<u64>,
     pub start_delay_max_us: Option<u64>,
     /// The latest any scheduler tick fired, beyond its 1 ms period.
@@ -927,7 +928,7 @@ impl WorkloadStats {
         })
     }
 
-    /// How long a read waited between its scheduled send time and its start.
+    /// How long a read waited between its dispatch and its start.
     fn record_start_delay(&self, delay: Duration) {
         let micros = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX).max(1);
         self.start_delay
@@ -1474,7 +1475,11 @@ pub fn spawn_scheduler(
                         let cache_timeout = access.cache_timeout;
                         reads.spawn(async move {
                             let started = Instant::now();
-                            stats.record_start_delay(started.saturating_duration_since(intended));
+                            // Queueing inside the runner: from the tick that
+                            // dispatched this read until it starts. The pacing
+                            // batch (reads due earlier in the tick period) is
+                            // not lag; it shows in the intended-time latency.
+                            stats.record_start_delay(started.saturating_duration_since(now));
                             let path = HttpReadPath {
                                 client: &client,
                                 cache_timeout,
