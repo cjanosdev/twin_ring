@@ -1,4 +1,4 @@
-version: '3.8'
+
 
 # Phase 1: Data initialization at full Cassandra power.
 #
@@ -6,6 +6,10 @@ version: '3.8'
 # 100k keys into the named volume. The volume persists after containers stop,
 # so docker-compose-baseline.yml can start a constrained Cassandra that already
 # has all the data on disk.
+#
+# This intentionally has more resources than the experiment configuration.
+# Override any INIT_CASSANDRA_* setting when Docker Desktop has a smaller
+# allocation; the constrained experiment settings remain in the baseline file.
 #
 # Usage:
 #   docker compose -f docker/docker-compose-init.yml down -v
@@ -25,27 +29,32 @@ services:
     volumes:
       - cassandra_data:/var/lib/cassandra
     environment:
-      - MAX_HEAP_SIZE=512M
-      - HEAP_NEWSIZE=128M
-      - CASSANDRA_CONCURRENT_READS=32
-      - CASSANDRA_CONCURRENT_WRITES=32
-      - CASSANDRA_CONCURRENT_COMPACTORS=1
+      - MAX_HEAP_SIZE=${INIT_CASSANDRA_HEAP_SIZE:-2G}
+      - HEAP_NEWSIZE=${INIT_CASSANDRA_NEW_HEAP_SIZE:-512M}
+      - CASSANDRA_CONCURRENT_READS=${INIT_CASSANDRA_CONCURRENT_READS:-64}
+      - CASSANDRA_CONCURRENT_WRITES=${INIT_CASSANDRA_CONCURRENT_WRITES:-64}
+      - CASSANDRA_CONCURRENT_COMPACTORS=${INIT_CASSANDRA_CONCURRENT_COMPACTORS:-4}
       - CASSANDRA_NUM_TOKENS=8
     entrypoint:
       - bash
       - -c
       - |
-        # Rate limiter disabled during init — full throughput for preload.
-        # native_transport_rate_limiting_enabled: false
-        # native_transport_max_requests_per_second: 400
+        # Apply the high-throughput initialization profile explicitly. The
+        # experiment compose writes its own constrained profile separately.
+        sed -i 's/^concurrent_reads:.*/concurrent_reads: ${INIT_CASSANDRA_CONCURRENT_READS:-64}/' /etc/cassandra/cassandra.yaml
+        sed -i 's/^concurrent_writes:.*/concurrent_writes: ${INIT_CASSANDRA_CONCURRENT_WRITES:-64}/' /etc/cassandra/cassandra.yaml
+        sed -i 's/^concurrent_compactors:.*/concurrent_compactors: ${INIT_CASSANDRA_CONCURRENT_COMPACTORS:-4}/' /etc/cassandra/cassandra.yaml
+        sed -i 's/^native_transport_max_threads:.*/native_transport_max_threads: ${INIT_CASSANDRA_NATIVE_TRANSPORT_THREADS:-32}/' /etc/cassandra/cassandra.yaml
         exec docker-entrypoint.sh cassandra -f
     healthcheck:
-      test: ["CMD", "bash", "-lc", "cqlsh -e 'SELECT now() FROM system.local'"]
+      # Run cqlsh directly. A login shell resets PATH and hides
+      # /opt/cassandra/bin, where the official image installs cqlsh.
+      test: ["CMD", "cqlsh", "-e", "SELECT now() FROM system.local"]
       interval: 5s
       timeout: 5s
       retries: 20
-    mem_limit: 1g
-    cpus: 2.0
+    mem_limit: ${INIT_CASSANDRA_MEMORY_LIMIT:-4g}
+    cpus: ${INIT_CASSANDRA_CPUS:-4.0}
 
   cassandra-init:
     image: cassandra:4.1
@@ -64,6 +73,7 @@ services:
     command: ["/app/preload"]
     environment:
       PRELOAD_KEYS: "100000"
+      PRELOAD_CONCURRENCY: ${PRELOAD_CONCURRENCY:-256}
       CASSANDRA_HOST: "cassandra"
       CASSANDRA_PORT: "9042"
     depends_on:

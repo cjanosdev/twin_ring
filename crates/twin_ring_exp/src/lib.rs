@@ -1,4 +1,5 @@
 //! TwinRing experiment infrastructure.
+#![recursion_limit = "256"]
 pub mod experiment;
 pub mod measurements;
 

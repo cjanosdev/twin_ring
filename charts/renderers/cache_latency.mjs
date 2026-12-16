@@ -5,7 +5,7 @@ import { STRATEGY_COLORS } from "../lib/load_csv.mjs";
 import { buildAnnotations } from "../lib/annotations.mjs";
 import { getCanvas } from "../lib/canvas.mjs";
 
-export async function renderCacheLatency(bySecond, faultStart, faultEnd, strategies, summaries, outDir) {
+export async function renderCacheLatency(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir) {
   const { datasets } = extractSeries(bySecond, strategies, "cache_p50_us");
   const annotations = buildAnnotations(faultStart, faultEnd, summaries, "baseline_cache_p50_us", "cache_p50 baseline");
 
@@ -30,7 +30,7 @@ export async function renderCacheLatency(bySecond, faultStart, faultEnd, strateg
         annotation: { annotations },
       },
       scales: {
-        x: { type: "linear", title: { display: true, text: "Elapsed seconds" } },
+        x: { type: "linear", max: runEnd, title: { display: true, text: "Elapsed seconds" } },
         y: { title: { display: true, text: "cache_p50 (µs)" }, beginAtZero: true },
       },
     },

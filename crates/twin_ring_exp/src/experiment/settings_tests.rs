@@ -18,6 +18,66 @@ fn defaults_define_a_complete_fixed_rate_protocol() {
     assert_eq!(cfg.warmup_ramp_secs().unwrap(), 60);
     assert_eq!(cfg.warmup_secs, 90);
     assert_eq!(cfg.poll_secs(), 5.0);
+    assert_eq!(cfg.fault_key_offset, 0);
+    assert_eq!(cfg.outage_primary_fraction, 1.0);
+    assert_eq!(cfg.zipf_exponent, 1.40);
+    assert_eq!(cfg.fault_zipf_exponent, 1.40);
+    assert_eq!(cfg.key_distribution, KeyDistribution::CohortZipf);
+    assert_eq!(cfg.scrambled_zipf_components, 10);
+    assert_eq!(cfg.min_baseline_hit_rate, 0.90);
+    assert!(
+        cfg.cache_timeout_as_miss,
+        "cache timeouts fail open by default"
+    );
+    assert_eq!(cfg.cache_timeout_ms, 10);
+}
+
+#[test]
+fn fault_key_offset_stays_in_the_preloaded_key_space() {
+    assert_eq!(
+        settings(&[("TR_FAULT_KEY_OFFSET", "50000")])
+            .unwrap()
+            .fault_key_offset,
+        50_000
+    );
+    let error = settings(&[("TR_FAULT_KEY_OFFSET", "100000")])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("TR_FAULT_KEY_OFFSET"), "{error}");
+}
+
+#[test]
+fn fault_zipf_exponent_may_broaden_only_the_fault_working_set() {
+    assert_eq!(
+        settings(&[("TR_FAULT_ZIPF_EXPONENT", "0.01")])
+            .unwrap()
+            .fault_zipf_exponent,
+        0.01
+    );
+    let error = settings(&[("TR_FAULT_ZIPF_EXPONENT", "0")])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("TR_FAULT_ZIPF_EXPONENT"), "{error}");
+}
+
+#[test]
+fn scrambled_zipf_is_an_explicit_recorded_workload_mode() {
+    let cfg = settings(&[
+        ("TR_KEY_DISTRIBUTION", "scrambled-zipf"),
+        ("TR_SCRAMBLED_ZIPF_COMPONENTS", "10"),
+    ])
+    .unwrap();
+    assert_eq!(cfg.key_distribution, KeyDistribution::ScrambledZipf);
+    assert_eq!(cfg.scrambled_zipf_components, 10);
+
+    for (name, value) in [
+        ("TR_KEY_DISTRIBUTION", "zipf"),
+        ("TR_SCRAMBLED_ZIPF_COMPONENTS", "0"),
+        ("TR_SCRAMBLED_ZIPF_COMPONENTS", "65"),
+    ] {
+        let error = settings(&[(name, value)]).unwrap_err().to_string();
+        assert!(error.contains(name), "{error}");
+    }
 }
 
 #[test]
@@ -178,6 +238,12 @@ fn recovery_thresholds_are_validated_before_starting_load() {
 #[test]
 fn scenarios_are_explicit_and_outage_settings_are_validated() {
     assert_eq!(settings(&[]).unwrap().scenario, Scenario::Overload);
+    assert_eq!(
+        settings(&[("TR_SCENARIO", "cache-flush")])
+            .unwrap()
+            .scenario,
+        Scenario::CacheFlush
+    );
     assert!(settings(&[("TR_SCENARIO", "both")]).is_err());
     let cfg = settings(&[
         ("TR_SCENARIO", "node-outage"),
@@ -188,6 +254,24 @@ fn scenarios_are_explicit_and_outage_settings_are_validated() {
     .unwrap();
     assert_eq!(cfg.outage_node, 3);
     assert_eq!(cfg.outage_secs, 45);
+    assert_eq!(cfg.outage_primary_fraction, 1.0);
+    assert_eq!(
+        settings(&[
+            ("TR_SCENARIO", "node-outage"),
+            ("TR_OUTAGE_PRIMARY_FRACTION", "0")
+        ])
+        .unwrap_err()
+        .to_string(),
+        "TR_OUTAGE_PRIMARY_FRACTION must be positive for node-outage"
+    );
+    let shifted = settings(&[
+        ("TR_SCENARIO", "node-outage"),
+        ("TR_FAULT_KEY_OFFSET", "50000"),
+        ("TR_FAULT_ZIPF_EXPONENT", "0.01"),
+    ])
+    .unwrap();
+    assert_eq!(shifted.fault_key_offset, 50_000);
+    assert_eq!(shifted.fault_zipf_exponent, 0.01);
 }
 
 #[test]

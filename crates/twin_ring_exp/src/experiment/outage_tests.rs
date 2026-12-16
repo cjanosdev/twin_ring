@@ -51,7 +51,7 @@ async fn successful_outage_stops_once_starts_once_and_confirms_readiness() {
     let mut outage = NodeOutage::new(control.clone());
     outage.stop().await.unwrap();
     outage.start().await.unwrap();
-    assert!(outage.needs_restore); // start acknowledgement is not readiness
+    assert!(!outage.needs_restore); // Docker acknowledged the restart.
     assert!(outage.events.restart_acknowledged_ms.is_some());
     assert!(outage.events.ready_ms.is_none());
     outage.confirm_ready().await.unwrap();
@@ -125,7 +125,7 @@ async fn restoration_failures_preserve_both_errors_and_remain_armed() {
 }
 
 #[tokio::test]
-async fn readiness_failure_cannot_disarm_restoration() {
+async fn readiness_failure_keeps_the_restart_unready() {
     let control = FakeControl {
         ready_error: true,
         ..FakeControl::default()
@@ -134,6 +134,32 @@ async fn readiness_failure_cannot_disarm_restoration() {
     outage.stop().await.unwrap();
     outage.start().await.unwrap();
     assert!(outage.confirm_ready().await.is_err());
-    assert!(outage.needs_restore);
+    assert!(!outage.needs_restore);
     assert!(outage.events.ready_ms.is_none());
+}
+
+#[tokio::test]
+async fn an_unready_restarted_node_is_recorded_as_observation_evidence() {
+    let control = FakeControl {
+        ready_error: true,
+        ..FakeControl::default()
+    };
+    let mut outage = NodeOutage::new(control);
+    outage.stop().await.unwrap();
+    outage.start().await.unwrap();
+
+    assert!(
+        outage
+            .confirm_ready_during(std::time::Duration::ZERO)
+            .await
+            .is_err()
+    );
+    assert!(outage.events.ready_ms.is_none());
+    assert!(
+        outage
+            .events
+            .readiness_error
+            .as_deref()
+            .is_some_and(|error| error.contains("wrong strategy"))
+    );
 }

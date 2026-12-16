@@ -7,5 +7,15 @@ __pycache__/
 .idea/
 node_modules/
 experiment_results/runs/
+experiment_results/batches/
+experiment_results/container-telemetry/
+*.log
+
+# Docs and notes are kept locally, not in the repo
+/docs/
+/notes/
+/THREE_NODE_CACHE_SETUP.md
+/rust_notes.txt
+/program_specific_notes.txt
 /CLAUDE.md
 /AGENTS.md

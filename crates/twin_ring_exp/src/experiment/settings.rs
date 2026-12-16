@@ -10,6 +10,39 @@ use super::recovery::RecoveryCriteria;
 use super::scenario::Scenario;
 use super::topology::NODES;
 
+/// Maps Zipf ranks to keys for the load generator.
+///
+/// `CohortZipf` preserves the original overlapping-cohort generator. The
+/// scrambled mode is an explicit new workload condition, rather than a silent
+/// replacement for historical runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyDistribution {
+    CohortZipf,
+    ScrambledZipf,
+}
+
+impl KeyDistribution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CohortZipf => "cohort-zipf",
+            Self::ScrambledZipf => "scrambled-zipf",
+        }
+    }
+}
+
+impl FromStr for KeyDistribution {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim() {
+            "cohort-zipf" => Ok(Self::CohortZipf),
+            "scrambled-zipf" => Ok(Self::ScrambledZipf),
+            _ => Err("expected cohort-zipf or scrambled-zipf".to_string()),
+        }
+    }
+}
+
 /// All tunable parameters for one experiment run.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ExperimentSettings {
@@ -17,9 +50,28 @@ pub struct ExperimentSettings {
     pub outage_secs: u64,
     /// One-based Docker control API node ID (1, 2, or 3).
     pub outage_node: usize,
+    /// Fraction of outage-phase traffic directed to keys owned by the stopped
+    /// node. This is strategy-neutral: every client uses the same routing and
+    /// one connection-failure fallback.
+    pub outage_primary_fraction: f64,
     pub recovery: RecoveryCriteria,
     /// Total distinct keys. Preloaded into Cassandra by the `preload` binary.
     pub key_space: u32,
+    /// Zipf exponent for the regular hot-key distribution. Higher values
+    /// concentrate traffic into fewer keys and make a warmed-cache steady state
+    /// measurable rather than an accidental property of the generator.
+    pub zipf_exponent: f64,
+    /// Zipf exponent used only during fault phases. A lower value broadens the
+    /// fault working set so an elevated offered rate remains backend demand.
+    pub fault_zipf_exponent: f64,
+    /// Maps sampled Zipf ranks to concrete Cassandra keys. This is recorded so
+    /// a scrambled run is never compared as if it used the legacy workload.
+    pub key_distribution: KeyDistribution,
+    /// Number of independently scrambled Zipf components used by
+    /// `scrambled-zipf`. A request selects one component uniformly.
+    pub scrambled_zipf_components: usize,
+    /// Minimum aggregate cache hit rate in the regular baseline.
+    pub min_baseline_hit_rate: f64,
     /// Requests offered per second at regular load across the whole cluster.
     pub regular_rps: usize,
 
@@ -40,6 +92,9 @@ pub struct ExperimentSettings {
     pub overload_rps: usize,
     pub overload_step_rps: usize,
     pub overload_step_secs: u64,
+    /// Rotates hot keys during elevated-load phases while keeping every key in
+    /// the preloaded key space. Zero preserves the same working set.
+    pub fault_key_offset: u32,
 
     // ── Observation ───────────────────────────────────────────────────────────
     pub observe_secs: u64,
@@ -51,6 +106,24 @@ pub struct ExperimentSettings {
     pub request_timeout_ms: u64,
     /// Safety bound for admitted requests. Excess offered demand is measured as shed.
     pub max_in_flight: usize,
+    /// Cassandra address the client reads on a cache miss (look-aside).
+    pub cassandra_endpoint: String,
+    /// Client database driver deadline. Matches the 120 ms the cache nodes
+    /// used before look-aside, just above Cassandra's 100 ms read timeout.
+    pub db_timeout_ms: u64,
+    /// Independent client database sessions, matching the three former
+    /// node sessions and the `baseline_no_cache` calibration.
+    pub db_sessions: usize,
+    /// Pause before re-checking the cache when another client holds the
+    /// key's fill lease (leased and combined).
+    pub lease_wait_ms: u64,
+    /// Fail open: a cache lookup that times out counts as a miss and the
+    /// client reads the database, instead of failing the read.
+    pub cache_timeout_as_miss: bool,
+    /// Deadline for every request to a cache node (lookup, backup, fill,
+    /// lease release). Short, like real look-aside clients: the database is
+    /// the fallback. Database reads keep `db_timeout_ms`.
+    pub cache_timeout_ms: u64,
     /// Permitted deviation between measured and configured regular offered rate.
     pub baseline_offered_rps_tolerance: f64,
     /// Member IDs used to build the L1 and L2 consistent-hash rings.
@@ -91,10 +164,17 @@ impl ExperimentSettings {
             }
         }
 
+        let zipf_exponent = setting(&read, "TR_ZIPF_EXPONENT", 1.40f64)?;
+        // Keep existing experiments unchanged unless a fault distribution is
+        // explicitly requested.
+        let fault_zipf_exponent = setting(&read, "TR_FAULT_ZIPF_EXPONENT", zipf_exponent)?;
+        let key_distribution = setting(&read, "TR_KEY_DISTRIBUTION", KeyDistribution::CohortZipf)?;
+
         let settings = Self {
             scenario: setting(&read, "TR_SCENARIO", Scenario::Overload)?,
             outage_secs: setting(&read, "TR_OUTAGE_SECS", 60u64)?,
             outage_node: setting(&read, "TR_OUTAGE_NODE", 1usize)?,
+            outage_primary_fraction: setting(&read, "TR_OUTAGE_PRIMARY_FRACTION", 1.0f64)?,
             recovery: RecoveryCriteria {
                 min_successful_rps_ratio: setting(&read, "TR_RECOVERY_MIN_GOODPUT_RATIO", 0.9f64)?,
                 max_latency_ratio: setting(&read, "TR_RECOVERY_MAX_LATENCY_RATIO", 2.0f64)?,
@@ -109,6 +189,11 @@ impl ExperimentSettings {
                 consecutive_windows: setting(&read, "TR_RECOVERY_CONSECUTIVE_WINDOWS", 3usize)?,
             },
             key_space: setting(&read, "TR_KEY_SPACE", 100_000u32)?,
+            zipf_exponent,
+            fault_zipf_exponent,
+            key_distribution,
+            scrambled_zipf_components: setting(&read, "TR_SCRAMBLED_ZIPF_COMPONENTS", 10usize)?,
+            min_baseline_hit_rate: setting(&read, "TR_MIN_BASELINE_HIT_RATE", 0.90f64)?,
             regular_rps: setting(&read, "TR_REGULAR_RPS", 7_000usize)?,
             warmup_secs: setting(&read, "TR_WARMUP_SECS", 90u64)?,
             warmup_start_rps: setting(&read, "TR_WARMUP_START_RPS", 1_000usize)?,
@@ -130,10 +215,18 @@ impl ExperimentSettings {
                 "TR_FAULT_RAMP_STEP_SECS",
                 3u64,
             )?,
+            fault_key_offset: setting(&read, "TR_FAULT_KEY_OFFSET", 0u32)?,
             observe_secs: setting(&read, "TR_OBSERVE_SECS", 180u64)?,
             poll_interval_secs: setting(&read, "TR_POLL_INTERVAL_SECS", 5u64)?,
             request_timeout_ms: setting(&read, "TR_REQUEST_TIMEOUT_MS", 500u64)?,
             max_in_flight: setting(&read, "TR_MAX_IN_FLIGHT", 12_000usize)?,
+            cassandra_endpoint: read("TR_CASSANDRA_ENDPOINT")?
+                .unwrap_or_else(|| "127.0.0.1:9042".to_string()),
+            db_timeout_ms: setting(&read, "TR_DB_TIMEOUT_MS", 120u64)?,
+            db_sessions: setting(&read, "TR_DB_SESSIONS", 3usize)?,
+            lease_wait_ms: setting(&read, "TR_LEASE_WAIT_MS", 10u64)?,
+            cache_timeout_as_miss: setting(&read, "TR_CACHE_TIMEOUT_AS_MISS", true)?,
+            cache_timeout_ms: setting(&read, "TR_CACHE_TIMEOUT_MS", 10u64)?,
             baseline_offered_rps_tolerance: setting(
                 &read,
                 "TR_BASELINE_OFFERED_RPS_TOLERANCE",
@@ -155,6 +248,17 @@ impl ExperimentSettings {
             "TR_OUTAGE_NODE must be 1, 2, or 3"
         );
         ensure!(self.outage_secs > 0, "TR_OUTAGE_SECS must be positive");
+        ensure!(
+            self.outage_primary_fraction.is_finite()
+                && (0.0..=1.0).contains(&self.outage_primary_fraction),
+            "TR_OUTAGE_PRIMARY_FRACTION must be a finite fraction between 0 and 1"
+        );
+        if self.scenario == Scenario::NodeOutage {
+            ensure!(
+                self.outage_primary_fraction > 0.0,
+                "TR_OUTAGE_PRIMARY_FRACTION must be positive for node-outage"
+            );
+        }
         for (name, value) in [
             (
                 "TR_RECOVERY_MIN_GOODPUT_RATIO",
@@ -196,6 +300,27 @@ impl ExperimentSettings {
         );
         ensure!(self.key_space > 0, "TR_KEY_SPACE must be greater than zero");
         ensure!(
+            self.zipf_exponent.is_finite() && self.zipf_exponent > 1.0,
+            "TR_ZIPF_EXPONENT must be finite and greater than 1"
+        );
+        ensure!(
+            self.fault_zipf_exponent.is_finite() && self.fault_zipf_exponent > 0.0,
+            "TR_FAULT_ZIPF_EXPONENT must be finite and greater than zero"
+        );
+        ensure!(
+            (1..=64).contains(&self.scrambled_zipf_components),
+            "TR_SCRAMBLED_ZIPF_COMPONENTS must be between 1 and 64"
+        );
+        ensure!(
+            self.min_baseline_hit_rate.is_finite()
+                && (0.0..=1.0).contains(&self.min_baseline_hit_rate),
+            "TR_MIN_BASELINE_HIT_RATE must be a finite fraction between 0 and 1"
+        );
+        ensure!(
+            self.fault_key_offset < self.key_space,
+            "TR_FAULT_KEY_OFFSET must be smaller than TR_KEY_SPACE"
+        );
+        ensure!(
             self.regular_rps > 0,
             "TR_REGULAR_RPS must be greater than zero"
         );
@@ -212,6 +337,18 @@ impl ExperimentSettings {
             "TR_MAX_IN_FLIGHT must be greater than zero"
         );
         ensure!(
+            !self.cassandra_endpoint.trim().is_empty(),
+            "TR_CASSANDRA_ENDPOINT must not be empty"
+        );
+        ensure!(
+            self.cache_timeout_ms <= self.request_timeout_ms,
+            "TR_CACHE_TIMEOUT_MS must not exceed TR_REQUEST_TIMEOUT_MS"
+        );
+        ensure!(
+            self.db_sessions > 0,
+            "TR_DB_SESSIONS must be greater than zero"
+        );
+        ensure!(
             self.baseline_offered_rps_tolerance.is_finite()
                 && (0.0..1.0).contains(&self.baseline_offered_rps_tolerance),
             "TR_BASELINE_OFFERED_RPS_TOLERANCE must be a finite fraction between 0 and 1"
@@ -226,6 +363,9 @@ impl ExperimentSettings {
             ("TR_OBSERVE_SECS", self.observe_secs),
             ("TR_POLL_INTERVAL_SECS", self.poll_interval_secs),
             ("TR_REQUEST_TIMEOUT_MS", self.request_timeout_ms),
+            ("TR_DB_TIMEOUT_MS", self.db_timeout_ms),
+            ("TR_LEASE_WAIT_MS", self.lease_wait_ms),
+            ("TR_CACHE_TIMEOUT_MS", self.cache_timeout_ms),
         ] {
             ensure!(value > 0, "{name} must be greater than zero");
         }

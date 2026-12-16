@@ -1,249 +1,358 @@
-//! No-cache baseline: ramp Cassandra concurrency until db_errors appear.
+//! Fixed-arrival-rate Cassandra capacity calibration with no cache in front.
 //!
-//! # Purpose
-//!
-//! Measures the raw Cassandra saturation point — the ops/sec at which the DB
-//! starts returning errors with no cache in front of it. This is the reference
-//! that makes the metastable experiment compelling:
-//!
-//!   - baseline_no_cache: Cassandra saturates at X ops/sec
-//!   - baseline (cached):  system handles Y total RPS, Cassandra only sees ~0.1X
-//!   - simple_metastable:  killing a cache node pushes Cassandra past X → failure
-//!
-//! # How to run
-//!
-//!   docker compose -f docker/docker-compose-baseline.yml up -d
-//!   cargo run -p twin_ring_exp --bin baseline_no_cache
-//!
-//! Output:
-//!   experiment_results/runs/<date>/baseline_no_cache_HHMMSS.csv
-//!   experiment_results/baseline_no_cache.json
+//! Run this against the constrained, preloaded baseline compose stack before
+//! selecting cache-experiment load levels.
 
-use anyhow::Result;
-use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
-use rand_distr::{Distribution, Zipf};
+use anyhow::{Result, ensure};
+use clap::Parser;
+use hdrhistogram::Histogram;
 use scylla::execution_profile::ExecutionProfile;
 use scylla::{Session, SessionBuilder};
+use serde::Serialize;
 use std::env;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, MissedTickBehavior};
 use twin_ring_core::experiment_path::results_path;
 
+const TICK: Duration = Duration::from_millis(1);
 
-// ============================================================
-// Configuration
-// ============================================================
-
-const KEY_SPACE: u32 = 100_000;
-
-/// Concurrency steps — doubles each time to find the cliff efficiently.
-const STEPS: &[usize] = &[10, 20, 40, 80, 160, 320, 640];
-
-/// How long to run at each concurrency level before measuring.
-/// 15s gives Cassandra time to reach steady state at each level.
-const STEP_SECS: u64 = 15;
-
-/// Client-side driver timeout — same as the cache node (apples-to-apples).
-const DRIVER_TIMEOUT_MS: u64 = 300;
-
-const BASELINE_NO_CACHE_JSON: &str = "experiment_results/baseline_no_cache.json";
-
-
-// ============================================================
-// Per-step statistics
-// ============================================================
+#[derive(Debug, Parser)]
+#[command(about = "Measure Cassandra capacity with fixed offered read rates and no cache")]
+struct Args {
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "500,1000,1500,2000,2500,3000,4000"
+    )]
+    rates: Vec<usize>,
+    #[arg(long, default_value_t = 15)]
+    warmup_secs: u64,
+    #[arg(long, default_value_t = 30)]
+    measure_secs: u64,
+    /// Match the cache-node Cassandra driver deadline by default.
+    #[arg(long, default_value_t = 120)]
+    request_timeout_ms: u64,
+    /// Independent Cassandra driver sessions. Match the three cache nodes so
+    /// capacity calibration has the same client-session topology as a run.
+    #[arg(long, default_value_t = 3)]
+    sessions: usize,
+    #[arg(long, default_value_t = 100)]
+    max_p99_ms: u64,
+    #[arg(long, default_value_t = 0.01)]
+    max_error_rate: f64,
+    #[arg(long, default_value_t = 12_000)]
+    max_in_flight: usize,
+    #[arg(long, default_value_t = 100_000)]
+    key_space: u32,
+}
 
 struct StepStats {
-    ops:    AtomicU64,
+    offered: AtomicU64,
+    admitted: AtomicU64,
+    shed: AtomicU64,
+    successful: AtomicU64,
     errors: AtomicU64,
-    latencies_us: Mutex<Vec<u128>>,
+    latencies_us: Mutex<Histogram<u64>>,
 }
 
 impl StepStats {
     fn new() -> Self {
-        StepStats {
-            ops:          AtomicU64::new(0),
-            errors:       AtomicU64::new(0),
-            latencies_us: Mutex::new(Vec::new()),
+        Self {
+            offered: AtomicU64::new(0),
+            admitted: AtomicU64::new(0),
+            shed: AtomicU64::new(0),
+            successful: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            latencies_us: Mutex::new(Histogram::new(3).expect("valid histogram")),
         }
     }
 
-    fn record(&self, latency_us: u128, is_error: bool) {
-        self.ops.fetch_add(1, Ordering::Relaxed);
-        if is_error {
+    fn record(&self, latency: Duration, success: bool) {
+        if success {
+            self.successful.fetch_add(1, Ordering::Relaxed);
+        } else {
             self.errors.fetch_add(1, Ordering::Relaxed);
         }
-        self.latencies_us.lock().unwrap().push(latency_us);
+        self.latencies_us
+            .lock()
+            .unwrap()
+            .record(
+                u64::try_from(latency.as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1),
+            )
+            .expect("positive latency");
     }
 
-    /// Drain and return (ops, errors, p50_us, p99_us).
-    fn snapshot_and_reset(&self) -> (u64, u64, u64, u64) {
-        let ops    = self.ops.swap(0, Ordering::Relaxed);
-        let errors = self.errors.swap(0, Ordering::Relaxed);
-        let mut lats = std::mem::take(&mut *self.latencies_us.lock().unwrap());
-        lats.sort_unstable();
-        let p50 = percentile(&lats, 0.50);
-        let p99 = percentile(&lats, 0.99);
-        (ops, errors, p50, p99)
-    }
-}
-
-fn percentile(sorted: &[u128], p: f64) -> u64 {
-    if sorted.is_empty() { return 0; }
-    let idx = ((sorted.len() as f64 * p).floor() as usize).min(sorted.len() - 1);
-    sorted[idx] as u64
-}
-
-
-// ============================================================
-// Worker
-// ============================================================
-
-fn spawn_worker(
-    worker_id: usize,
-    session: Arc<Session>,
-    active_ceiling: Arc<AtomicUsize>,
-    stats: Arc<StepStats>,
-) {
-    tokio::spawn(async move {
-        let mut rng = ChaCha8Rng::seed_from_u64(worker_id as u64);
-        let zipf = Zipf::new(KEY_SPACE as f64, 0.9).unwrap();
-        loop {
-            if worker_id >= active_ceiling.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                continue;
-            }
-            let k = (zipf.sample(&mut rng) as u32).saturating_sub(1);
-            let key = format!("key{}", k);
-            let t = Instant::now();
-            let is_error = session
-                .query("SELECT value FROM kvstore.kv WHERE key = ?", (&key,))
-                .await
-                .is_err();
-            let latency_us = t.elapsed().as_micros();
-            stats.record(latency_us, is_error);
-            tokio::task::yield_now().await;
+    fn snapshot(&self, offered_rps: usize, duration: Duration) -> StepResult {
+        let offered = self.offered.load(Ordering::Relaxed);
+        let admitted = self.admitted.load(Ordering::Relaxed);
+        let shed = self.shed.load(Ordering::Relaxed);
+        let successful = self.successful.load(Ordering::Relaxed);
+        let errors = self.errors.load(Ordering::Relaxed);
+        let histogram = self.latencies_us.lock().unwrap();
+        StepResult {
+            offered_rps,
+            duration_secs: duration.as_secs_f64(),
+            offered,
+            admitted,
+            shed,
+            successful,
+            errors,
+            successful_rps: successful as f64 / duration.as_secs_f64(),
+            error_rate: (admitted > 0).then(|| errors as f64 / admitted as f64),
+            shed_rate: (offered > 0).then(|| shed as f64 / offered as f64),
+            p50_us: (!histogram.is_empty()).then(|| histogram.value_at_quantile(0.50)),
+            p99_us: (!histogram.is_empty()).then(|| histogram.value_at_quantile(0.99)),
+            healthy: false,
         }
-    });
+    }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct StepResult {
+    offered_rps: usize,
+    duration_secs: f64,
+    offered: u64,
+    admitted: u64,
+    shed: u64,
+    successful: u64,
+    errors: u64,
+    successful_rps: f64,
+    error_rate: Option<f64>,
+    shed_rate: Option<f64>,
+    p50_us: Option<u64>,
+    p99_us: Option<u64>,
+    healthy: bool,
+}
 
-// ============================================================
-// Main
-// ============================================================
+#[derive(Debug, Serialize)]
+struct Report {
+    protocol: &'static str,
+    cassandra_endpoint: String,
+    key_space: u32,
+    driver_timeout_ms: u64,
+    sessions: usize,
+    max_p99_ms: u64,
+    max_error_rate: f64,
+    max_in_flight: usize,
+    warmup_secs: u64,
+    measure_secs: u64,
+    steps: Vec<StepResult>,
+    sustainable_capacity_rps: Option<usize>,
+    first_unhealthy_rate_rps: Option<usize>,
+}
+
+#[derive(Default)]
+struct ArrivalPacer {
+    fractional: f64,
+}
+
+impl ArrivalPacer {
+    fn arrivals(&mut self, rate: usize, elapsed: Duration) -> usize {
+        let due = self.fractional + rate as f64 * elapsed.as_secs_f64();
+        let count = due.floor().min(usize::MAX as f64) as usize;
+        self.fractional = due - count as f64;
+        count
+    }
+}
+
+async fn run_rate(
+    sessions: Vec<Arc<Session>>,
+    rate: usize,
+    duration: Duration,
+    max_in_flight: usize,
+    key_space: u32,
+) -> StepResult {
+    let stats = Arc::new(StepStats::new());
+    let permits = Arc::new(Semaphore::new(max_in_flight));
+    let mut reads = JoinSet::new();
+    let started = Instant::now();
+    let deadline = started + duration;
+    let mut last_tick = started;
+    let mut key_index = 0u32;
+    let mut pacer = ArrivalPacer::default();
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    while Instant::now() < deadline {
+        tick.tick().await;
+        let now = Instant::now();
+        let elapsed = now
+            .saturating_duration_since(last_tick)
+            .min(Duration::from_secs(1));
+        last_tick = now;
+        for _ in 0..pacer.arrivals(rate, elapsed) {
+            stats.offered.fetch_add(1, Ordering::Relaxed);
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                stats.shed.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            stats.admitted.fetch_add(1, Ordering::Relaxed);
+            let key = format!("key{key_index}");
+            key_index = (key_index + 1) % key_space;
+            let session = Arc::clone(&sessions[key_index as usize % sessions.len()]);
+            let stats = stats.clone();
+            reads.spawn(async move {
+                let began = Instant::now();
+                let success = session
+                    .query("SELECT value FROM kvstore.kv WHERE key = ?", (key,))
+                    .await
+                    .is_ok();
+                stats.record(began.elapsed(), success);
+                drop(permit);
+            });
+        }
+        while reads.try_join_next().is_some() {}
+    }
+    while reads.join_next().await.is_some() {}
+    stats.snapshot(rate, duration)
+}
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
-    std::fs::create_dir_all("experiment_results")?;
+    let args = Args::parse();
+    ensure!(
+        !args.rates.is_empty(),
+        "at least one --rates value is required"
+    );
+    ensure!(
+        args.rates.iter().all(|rate| *rate > 0),
+        "rates must be positive"
+    );
+    ensure!(
+        args.warmup_secs > 0 && args.measure_secs > 0,
+        "durations must be positive"
+    );
+    ensure!(
+        args.key_space > 0 && args.max_in_flight > 0 && args.sessions > 0,
+        "key space, in-flight limit, and sessions must be positive"
+    );
+    ensure!(
+        args.max_error_rate.is_finite() && (0.0..=1.0).contains(&args.max_error_rate),
+        "max error rate must be a fraction"
+    );
 
-    let cassandra_host = env::var("CASSANDRA_HOST").unwrap_or_else(|_| "localhost".to_string());
-    let cassandra_port = env::var("CASSANDRA_PORT").unwrap_or_else(|_| "9042".to_string());
-    let known_node = format!("{}:{}", cassandra_host, cassandra_port);
-
-    let execution_profile = ExecutionProfile::builder()
-        .request_timeout(Some(Duration::from_millis(DRIVER_TIMEOUT_MS)))
+    let host = env::var("CASSANDRA_HOST").unwrap_or_else(|_| "localhost".into());
+    let port = env::var("CASSANDRA_PORT").unwrap_or_else(|_| "9042".into());
+    let endpoint = format!("{host}:{port}");
+    let profile = ExecutionProfile::builder()
+        .request_timeout(Some(Duration::from_millis(args.request_timeout_ms)))
         .build();
-
-    println!("Connecting to Cassandra at {}...", known_node);
-    let session = Arc::new(
-        SessionBuilder::new()
-            .known_node(&known_node)
-            .default_execution_profile_handle(execution_profile.into_handle())
-            .build()
-            .await?,
-    );
-    println!("Connected.\n");
-
-    let out_path = results_path("baseline_no_cache")?;
-    let mut csv_writer = csv::Writer::from_path(&out_path)?;
-    csv_writer.write_record(["step", "workers", "ops_per_sec", "db_p50_us", "db_p99_us", "db_errors"])?;
-    csv_writer.flush()?;
-    println!("CSV -> {}\n", out_path.display());
-
-    let stats = Arc::new(StepStats::new());
-    let active_ceiling = Arc::new(AtomicUsize::new(0));
-
-    // Pre-spawn the maximum number of workers — they sleep until ceiling rises.
-    let max_workers = *STEPS.last().unwrap();
-    for worker_id in 0..max_workers {
-        spawn_worker(worker_id, session.clone(), active_ceiling.clone(), stats.clone());
+    println!("Connecting directly to Cassandra at {endpoint}…");
+    let mut sessions = Vec::with_capacity(args.sessions);
+    for _ in 0..args.sessions {
+        sessions.push(Arc::new(
+            SessionBuilder::new()
+                .known_node(&endpoint)
+                .default_execution_profile_handle(profile.clone().into_handle())
+                .build()
+                .await?,
+        ));
     }
 
-    println!(
-        "{:<6}  {:<10}  {:<12}  {:<12}  {:<12}  {:<10}",
-        "step", "workers", "ops/sec", "db_p50_us", "db_p99_us", "db_errors"
-    );
-    println!("{}", "-".repeat(68));
+    let csv_path = results_path("cassandra_capacity")?;
+    let summary_path = csv_path.with_file_name(format!(
+        "{}_summary.json",
+        csv_path.file_stem().unwrap().to_string_lossy()
+    ));
+    let mut csv = csv::Writer::from_path(&csv_path)?;
+    csv.write_record([
+        "offered_rps",
+        "duration_secs",
+        "offered",
+        "admitted",
+        "shed",
+        "successful",
+        "errors",
+        "successful_rps",
+        "error_rate",
+        "shed_rate",
+        "p50_us",
+        "p99_us",
+        "healthy",
+    ])?;
+    println!("Capacity samples → {}", csv_path.display());
 
-    let mut last_clean: Option<(usize, f64, u64)> = None; // (workers, ops/s, p50)
-    let mut saturation: Option<(usize, f64)> = None;      // (workers, ops/s)
-
-    for (step_idx, &workers) in STEPS.iter().enumerate() {
-        // Warm up new workers before the measurement window.
-        active_ceiling.store(workers, Ordering::Relaxed);
-        // Discard any stats accumulated during the ramp-up.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        stats.snapshot_and_reset();
-
-        // Measure for STEP_SECS.
-        tokio::time::sleep(Duration::from_secs(STEP_SECS)).await;
-        let (ops, errors, p50, p99) = stats.snapshot_and_reset();
-        let ops_per_sec = ops as f64 / STEP_SECS as f64;
-
+    let mut steps = Vec::new();
+    for &rate in &args.rates {
+        println!("\n{rate}/s: settling for {}s…", args.warmup_secs);
+        run_rate(
+            sessions.clone(),
+            rate,
+            Duration::from_secs(args.warmup_secs),
+            args.max_in_flight,
+            args.key_space,
+        )
+        .await;
+        println!("{rate}/s: measuring for {}s…", args.measure_secs);
+        let mut step = run_rate(
+            sessions.clone(),
+            rate,
+            Duration::from_secs(args.measure_secs),
+            args.max_in_flight,
+            args.key_space,
+        )
+        .await;
+        step.healthy = step.error_rate.is_some_and(|v| v <= args.max_error_rate)
+            && step.shed_rate.is_some_and(|v| v <= args.max_error_rate)
+            && step.p99_us.is_some_and(|p99| p99 <= args.max_p99_ms * 1000);
         println!(
-            "{:<6}  {:<10}  {:<12.0}  {:<12}  {:<12}  {:<10}",
-            step_idx + 1, workers, ops_per_sec, p50, p99, errors
+            "  success={:.0}/s errors={:.2}% p99={}µs => {}",
+            step.successful_rps,
+            step.error_rate.unwrap_or(1.0) * 100.0,
+            step.p99_us
+                .map_or_else(|| "unobserved".into(), |v| format!("{v}")),
+            if step.healthy { "healthy" } else { "unhealthy" },
         );
-
-        csv_writer.write_record(&[
-            (step_idx + 1).to_string(),
-            workers.to_string(),
-            format!("{:.1}", ops_per_sec),
-            p50.to_string(),
-            p99.to_string(),
-            errors.to_string(),
-        ])?;
-        csv_writer.flush()?;
-
-        if errors > 0 {
-            saturation = Some((workers, ops_per_sec));
-            println!("\n  db_errors appeared — Cassandra saturated at step {}.", step_idx + 1);
-            break;
-        }
-
-        last_clean = Some((workers, ops_per_sec, p50));
+        csv.serialize(&step)?;
+        csv.flush()?;
+        steps.push(step);
     }
 
-    // ── Summary ────────────────────────────────────────────────────────────────
-    println!();
-    match (saturation, last_clean) {
-        (Some((sat_workers, sat_ops)), Some((clean_workers, clean_ops, clean_p50))) => {
-            println!("Saturation point:");
-            println!("   workers={sat_workers}  ops/sec={sat_ops:.0}  <- db_errors first appeared");
-            println!("Last clean step:");
-            println!("   workers={clean_workers}  ops/sec={clean_ops:.0}  db_p50={clean_p50}µs");
-
-            let json = serde_json::json!({
-                "saturation_workers":     sat_workers,
-                "saturation_ops_per_sec": sat_ops,
-                "last_clean_workers":     clean_workers,
-                "last_clean_ops_per_sec": clean_ops,
-                "last_clean_db_p50_us":   clean_p50,
-            });
-            std::fs::write(BASELINE_NO_CACHE_JSON, serde_json::to_string_pretty(&json)?)?;
-            println!("\nSaved -> {BASELINE_NO_CACHE_JSON}");
+    let sustainable_capacity_rps = steps
+        .iter()
+        .filter(|step| step.healthy)
+        .map(|step| step.offered_rps)
+        .max();
+    let first_unhealthy_rate_rps = steps
+        .iter()
+        .find(|step| !step.healthy)
+        .map(|step| step.offered_rps);
+    let report = Report {
+        protocol: "fixed_arrival_rate_no_cache_v1",
+        cassandra_endpoint: endpoint,
+        key_space: args.key_space,
+        driver_timeout_ms: args.request_timeout_ms,
+        sessions: args.sessions,
+        max_p99_ms: args.max_p99_ms,
+        max_error_rate: args.max_error_rate,
+        max_in_flight: args.max_in_flight,
+        warmup_secs: args.warmup_secs,
+        measure_secs: args.measure_secs,
+        steps,
+        sustainable_capacity_rps,
+        first_unhealthy_rate_rps,
+    };
+    std::fs::write(&summary_path, serde_json::to_string_pretty(&report)?)?;
+    println!("Capacity summary → {}", summary_path.display());
+    match (
+        report.sustainable_capacity_rps,
+        report.first_unhealthy_rate_rps,
+    ) {
+        (Some(healthy), Some(unhealthy)) => {
+            println!("Measured capacity: {healthy}/s healthy; first unhealthy rate: {unhealthy}/s.")
         }
-        (None, Some((clean_workers, clean_ops, clean_p50))) => {
-            println!("No saturation observed up to {} workers.", STEPS.last().unwrap());
-            println!("Last step: workers={clean_workers}  ops/sec={clean_ops:.0}  db_p50={clean_p50}µs");
-            println!("Consider adding more steps to STEPS[] in baseline_no_cache.rs.");
-        }
-        _ => {
-            println!("No data collected — did the binary exit before any step completed?");
-        }
+        (Some(healthy), None) => println!(
+            "Measured capacity is at least {healthy}/s; extend --rates to find the boundary."
+        ),
+        _ => println!(
+            "No tested rate met the configured health criteria; inspect the CSV before cache experiments."
+        ),
     }
-
     Ok(())
 }

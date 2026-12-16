@@ -9,6 +9,7 @@ use std::str::FromStr;
 pub enum Scenario {
     Overload,
     NodeOutage,
+    CacheFlush,
 }
 
 impl Scenario {
@@ -16,12 +17,14 @@ impl Scenario {
         match self {
             Self::Overload => "overload",
             Self::NodeOutage => "node-outage",
+            Self::CacheFlush => "cache-flush",
         }
     }
     pub fn protocol(self) -> &'static str {
         match self {
             Self::Overload => "overload_only_v1",
             Self::NodeOutage => "node_outage_v1",
+            Self::CacheFlush => "cache_flush_v1",
         }
     }
 }
@@ -32,7 +35,8 @@ impl FromStr for Scenario {
         match value {
             "overload" => Ok(Self::Overload),
             "node-outage" => Ok(Self::NodeOutage),
-            _ => bail!("TR_SCENARIO must be overload or node-outage"),
+            "cache-flush" => Ok(Self::CacheFlush),
+            _ => bail!("TR_SCENARIO must be overload, node-outage, or cache-flush"),
         }
     }
 }

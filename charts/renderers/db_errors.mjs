@@ -4,9 +4,17 @@ import { extractSeries } from "../lib/pivot.mjs";
 import { STRATEGY_COLORS } from "../lib/load_csv.mjs";
 import { buildAnnotations } from "../lib/annotations.mjs";
 import { getCanvas } from "../lib/canvas.mjs";
+import { clientDbSeries } from "../lib/client_db.mjs";
 
-export async function renderDbErrors(bySecond, faultStart, faultEnd, strategies, summaries, outDir) {
-  const { datasets } = extractSeries(bySecond, strategies, "db_errors");
+export async function renderDbErrors(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir) {
+  // Prefer the client's totals (they include a stopped node's keys); fall
+  // back to the per-node CSV for runs recorded before look-aside.
+  const csv = extractSeries(bySecond, strategies, "db_errors").datasets;
+  const datasets = strategies.map(strategy => ({
+    strategy,
+    data: clientDbSeries(summaries[strategy])?.errors
+      ?? csv.find(d => d.strategy === strategy)?.data ?? [],
+  }));
   const annotations = buildAnnotations(faultStart, faultEnd, summaries, null, null);
 
   const config = {
@@ -31,7 +39,7 @@ export async function renderDbErrors(bySecond, faultStart, faultEnd, strategies,
         annotation: { annotations },
       },
       scales: {
-        x: { type: "linear", title: { display: true, text: "Elapsed seconds" } },
+        x: { type: "linear", max: runEnd, title: { display: true, text: "Elapsed seconds" } },
         y: { title: { display: true, text: "DB errors" }, beginAtZero: true },
       },
     },

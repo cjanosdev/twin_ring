@@ -1,35 +1,30 @@
-/// Combined cache: LRU+TTL with dual-ring hot-key replication (L2 hot store for fallback promotion),
-/// and access-count-based hot-key identification (TTL-tier signal).
+/// Combined cache: the leased, TTL-tiered and dual-ring mitigations in one strategy.
 ///
-/// **Research question:** Does composing all three mitigations together produce
-/// better metastability resistance than any single strategy alone?
+/// **Research question:** Does composing all three mitigations produce better
+/// metastability resistance than any single strategy alone?
 ///
-/// **Composition design:**
-/// - Main store  → `LeasedCache`'s LRU + TTL storage
-/// - L2 hot store → `HotStore` (dual-ring replication, separate from main cache)
-/// - Access counters → `HashMap<String, u64>` (lightweight, not a full tier store)
+/// **State (one mutex, `CombinedInner`):**
+/// - L1 store: `HashMap` + `VecDeque` LRU with a per-entry `access_count`.
+/// - Fill leases: at most one in-flight backing-store fill per key (500ms lease).
+/// - L2 hot store: the latest replica snapshot received from each primary,
+///   kept on disk (shared `DiskHotStore`), so it uses no L1 RAM.
 ///
-/// On `get`:
-///   1. Check main LRU+TTL store (fast path)
-///   2. On miss, check L2 hot store — if found, promote ALL hot items from that
-///      source node into the main cache (bulk warm-up, same as dual-ring)
-///   3. Increment access counter on any hit — used for top-K hot-key selection
+/// **L1 read (`lookup_or_acquire`, used by the node's `/get`):**
+///   1. Expired entries are removed first; a read can never revive one.
+///   2. A live hit increments `access_count`. The 2nd hit extends the entry to
+///      `filled_at + 2T`; the 8th to `filled_at + 4T` (same rule as TTL-tiered).
+///      Deadlines are anchored to the fill, so continued reads cannot extend further.
+///   3. On a miss, the first caller gets `LeaseGranted` and fetches Cassandra;
+///      concurrent callers get `LeaseHeld` and do not query Cassandra.
 ///
-/// On replication tick:
-///   Pick top-K entries by access_count, POST to backup node's /replicate.
+/// **L2 read (`get_from_backup`, used by the node's `/backup`):**
+///   Only the key's designated backup answers. A replica hit is promoted into L1
+///   as a new Cold fill. The L2 miss path does not take a lease.
 ///
-/// Lease behavior is intentionally disabled until this strategy receives its
-/// own rewrite around the explicit `LeaseLookup` protocol.
-///
-/// No TTL tier data duplication.
-///   Tiering is expressed as access_count → hot_store promotion, not separate
-///   TierBucket stores. Hot-store entries have no TTL (replaced wholesale on each
-///   replication tick). This avoids 3× memory and 3× lock contention.
-///
-/// Future extension points (not implemented):
-/// - TODO: quorum guard before promotion (false-positive prevention)
-/// - TODO: ML-based hot-key selection (access_count is the raw signal)
-/// - TODO: bloom filter per replication batch (client-side absence hints)
+/// **Replication tick (`spawn_replication_task`):**
+///   The hottest `hot_fraction` (default 5%) of this node's own live keys go to each
+///   key's backup node's `/replicate`. A receiver keeps only the newest snapshot
+///   per sender; hot-store entries have no TTL and are replaced wholesale.
 use crate::cache_backend::CacheBackend;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
@@ -43,46 +38,8 @@ pub use crate::cache_dual_ring::ReplicatePayload;
 
 type NodeId = usize;
 
-// ── Hot store — same semantics as DualRingCache's HotStore ────────────────────
-
-#[derive(Default)]
-struct HotStore {
-    by_node: HashMap<NodeId, ReplicaSnapshot>,
-}
-
-struct ReplicaSnapshot {
-    version: crate::cache_dual_ring::SnapshotVersion,
-    entries: HashMap<String, String>,
-}
-
-impl HotStore {
-    fn get_from(&self, primary: NodeId, key: &str) -> Option<String> {
-        self.by_node.get(&primary)?.entries.get(key).cloned()
-    }
-    fn receive(
-        &mut self,
-        from_node: NodeId,
-        version: crate::cache_dual_ring::SnapshotVersion,
-        entries: Vec<crate::cache_dual_ring::ReplicateEntry>,
-    ) -> bool {
-        if self
-            .by_node
-            .get(&from_node)
-            .is_some_and(|current| version <= current.version)
-        {
-            return false;
-        }
-        let map: HashMap<String, String> = entries.into_iter().map(|e| (e.key, e.value)).collect();
-        self.by_node.insert(
-            from_node,
-            ReplicaSnapshot {
-                version,
-                entries: map,
-            },
-        );
-        true
-    }
-}
+// The L2 replica store is shared with dual-ring and kept on disk.
+use crate::cache_dual_ring::DiskHotStore;
 
 // ── CombinedInner — shared mutable state ─────────────────────────────────────
 
@@ -94,7 +51,7 @@ struct CombinedInner {
     leases: HashMap<String, ActiveLease>,
     next_lease_token: u64,
     lease_duration: Duration,
-    hot_store: HotStore,
+    hot_store: DiskHotStore,
 }
 
 /// Ownership token for one in-flight backing-store fill.
@@ -102,6 +59,23 @@ struct CombinedInner {
 pub struct CombinedLease {
     key: String,
     token: u64,
+}
+
+impl CombinedLease {
+    /// The lease number handed to the client, which reads the database and
+    /// sends it back with the fill (look-aside).
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// Rebuild the lease a client sent back. This grants nothing by itself:
+    /// a fill or release only succeeds if the token still owns the key.
+    pub fn from_token(key: impl Into<String>, token: u64) -> Self {
+        CombinedLease {
+            key: key.into(),
+            token,
+        }
+    }
 }
 
 /// Result of a normal Combined L1 lookup.
@@ -120,7 +94,13 @@ struct CombinedEntry {
 }
 
 impl CombinedInner {
+    /// Test constructor: replicas go to a temporary folder deleted on drop.
+    #[cfg(test)]
     fn new(max_entries: usize, default_ttl: Duration) -> Self {
+        Self::with_hot_store(max_entries, default_ttl, DiskHotStore::temporary())
+    }
+
+    fn with_hot_store(max_entries: usize, default_ttl: Duration, hot_store: DiskHotStore) -> Self {
         CombinedInner {
             entries: HashMap::with_capacity(max_entries + 1),
             lru_order: VecDeque::with_capacity(max_entries + 1),
@@ -129,7 +109,7 @@ impl CombinedInner {
             leases: HashMap::new(),
             next_lease_token: 0,
             lease_duration: Duration::from_millis(500),
-            hot_store: HotStore::default(),
+            hot_store,
         }
     }
 
@@ -259,7 +239,7 @@ impl CombinedInner {
 
     fn top_k_hot(
         &self,
-        k: usize,
+        hot_fraction: f64,
         owner: NodeId,
         ring: &crate::cache_dual_ring::DualRing,
     ) -> Vec<crate::cache_dual_ring::ReplicateEntry> {
@@ -278,7 +258,10 @@ impl CombinedInner {
                 .cmp(&left.1.access_count)
                 .then_with(|| left.0.cmp(right.0))
         });
-        entries.truncate(k);
+        entries.truncate(crate::cache_dual_ring::hot_key_count(
+            hot_fraction,
+            entries.len(),
+        ));
         entries
             .into_iter()
             .map(|(key, entry)| crate::cache_dual_ring::ReplicateEntry {
@@ -298,7 +281,7 @@ struct ActiveLease {
 
 pub struct CombinedCache {
     inner: Arc<Mutex<CombinedInner>>,
-    top_k: usize,
+    hot_fraction: f64,
     default_ttl: Duration,
     server_index: NodeId,
     ring: Arc<RwLock<Arc<crate::cache_dual_ring::DualRing>>>,
@@ -307,29 +290,41 @@ pub struct CombinedCache {
 impl CombinedCache {
     /// Create a new CombinedCache.
     ///
-    /// `top_k`: how many hot keys to replicate per interval.
+    /// `hot_fraction`: share of this node's own live keys, hottest first, to
+    /// replicate each interval (0 < fraction <= 1; 0.05 = top 5%).
     /// Node identity and peer URLs are read from env vars at replication time:
     ///   `NODE_INDEX` — this node's zero-based index (0, 1, or 2)
     ///   `PEER_URLS` — comma-separated list of peer base URLs
+    /// `hot_store_dir`: folder (ideally on SSD) for replicas from other nodes.
     pub fn new(
         default_ttl: Duration,
         max_entries: usize,
-        top_k: usize,
+        hot_fraction: f64,
         server_index: NodeId,
         ring: crate::cache_dual_ring::DualRing,
-    ) -> Self {
-        CombinedCache {
-            inner: Arc::new(Mutex::new(CombinedInner::new(max_entries, default_ttl))),
-            top_k,
+        hot_store_dir: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        assert!(
+            hot_fraction > 0.0 && hot_fraction <= 1.0,
+            "hot fraction must be greater than 0 and at most 1"
+        );
+        let hot_store = DiskHotStore::open(hot_store_dir)?;
+        Ok(CombinedCache {
+            inner: Arc::new(Mutex::new(CombinedInner::with_hot_store(
+                max_entries,
+                default_ttl,
+                hot_store,
+            ))),
+            hot_fraction,
             default_ttl,
             server_index,
             ring: Arc::new(RwLock::new(Arc::new(ring))),
-        }
+        })
     }
 
     /// Handle a `/replicate` POST from a peer node.
     pub fn receive_replicate(&self, payload: ReplicatePayload) {
-        self.inner.lock().unwrap().hot_store.receive(
+        self.inner.lock().unwrap().hot_store.replace_from(
             payload.from_node,
             payload.version,
             payload.entries,
@@ -374,30 +369,14 @@ impl CombinedCache {
     }
 
     pub fn replicas_from(&self, primary: NodeId) -> Vec<crate::cache_dual_ring::ReplicateEntry> {
-        self.inner
-            .lock()
-            .unwrap()
-            .hot_store
-            .by_node
-            .get(&primary)
-            .map(|snapshot| {
-                snapshot
-                    .entries
-                    .iter()
-                    .map(|(key, value)| crate::cache_dual_ring::ReplicateEntry {
-                        key: key.clone(),
-                        value: value.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.inner.lock().unwrap().hot_store.entries_from(primary)
     }
 
     /// Spawn the background replication loop.
     /// Must be called from a tokio async context.
     pub fn spawn_replication_task(self: &Arc<Self>, interval: Duration) {
         let inner = Arc::clone(&self.inner);
-        let top_k = self.top_k;
+        let hot_fraction = self.hot_fraction;
         let my_node_id = self.server_index;
         let ring = Arc::clone(&self.ring);
 
@@ -416,7 +395,10 @@ impl CombinedCache {
                 // Collect top-K hot key names (brief lock)
                 let entries = {
                     let ring = ring.read().unwrap();
-                    inner.lock().unwrap().top_k_hot(top_k, my_node_id, &ring)
+                    inner
+                        .lock()
+                        .unwrap()
+                        .top_k_hot(hot_fraction, my_node_id, &ring)
                 };
                 if entries.is_empty() {
                     continue;
@@ -466,24 +448,13 @@ impl CombinedCache {
             }
         });
     }
-
-    /// Look up a key, falling back to the L2 hot store on a miss.
-    /// On hot-store hit: promotes ALL hot items from the source node into the main cache.
-    fn get_internal(&self, key: &str) -> Option<String> {
-        // Fast path: main LRU+TTL cache
-        if let Some(val) = self.inner.lock().unwrap().get(key) {
-            return Some(val);
-        }
-
-        None
-    }
 }
 
 impl Clone for CombinedCache {
     fn clone(&self) -> Self {
         CombinedCache {
             inner: Arc::clone(&self.inner),
-            top_k: self.top_k,
+            hot_fraction: self.hot_fraction,
             default_ttl: self.default_ttl,
             server_index: self.server_index,
             ring: Arc::clone(&self.ring),
@@ -492,8 +463,10 @@ impl Clone for CombinedCache {
 }
 
 impl CacheBackend for CombinedCache {
+    /// Plain L1 read with the same expiry and promotion rules, but no lease.
+    /// The node's `/get` uses `lookup_or_acquire` instead.
     fn get(&self, key: &str) -> Option<String> {
-        self.get_internal(key)
+        self.inner.lock().unwrap().get(key)
     }
 
     fn put(&self, key: String, value: String) {
@@ -516,6 +489,15 @@ impl CacheBackend for CombinedCache {
             .values()
             .filter(|entry| entry.expires_at > now)
             .count()
+    }
+
+    fn clear(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let count = inner.entries.len();
+        inner.entries.clear();
+        inner.lru_order.clear();
+        inner.hot_store.clear();
+        count
     }
 
     fn evict_expired(&self) {

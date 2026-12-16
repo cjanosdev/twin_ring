@@ -2,52 +2,67 @@
 
 A research project for studying **metastable failures** in distributed caching systems.
 
-Metastable failure: a system enters a degraded state (high latency, low cache hit rate) and **cannot self-recover** even after the original fault is resolved. The feedback loop:
+Metastable failure: a system enters a degraded state (high latency, low cache hit rate) and
+**cannot self-recover** even after the original fault is resolved. The feedback loop:
 
 ```
 cold cache → every request hits Cassandra → Cassandra saturates
            → cache fills too slowly to keep up with TTL expiry
-           → cache stays cold → repeat forever
+           → cache stays cold → repeat
 ```
+
+The project compares five cache strategies to see which of them break this loop.
 
 ---
 
 ## Architecture
 
 ```
-Experiment binary (cargo run)
-    │  HTTP GET /get/{key}
+Experiment runner / client (cargo run --bin exp)
+    │  1. GET /get/{key} on the key's L1 node        ──hit──▶ done
+    │  2. miss → read Cassandra itself (120ms timeout) → POST /fill/{key} to L1
+    │  3. L1 unreachable → GET /backup/{key} (dual-ring, combined) → else Cassandra, not cached
     ▼
-cache_node_1 :8001  ─┐
-cache_node_2 :8002  ─┤  key-based routing (key % 6 → primary node)  →  Cassandra :9042
-cache_node_3 :8003  ─┘  in-memory TTL cache, 300ms Cassandra driver timeout
+cache_node_1 :8001  (metrics :9001) ─┐
+cache_node_2 :8002  (metrics :9002) ─┤  in-memory cache only; never reads Cassandra
+cache_node_3 :8003  (metrics :9003) ─┘
 
-control :9000   (POST /kill/{node_id}, POST /start/{node_id}, GET /cassandra-mem)
+Cassandra :9042      read by the client only (look-aside)
+control :9000        (POST /kill/{id}, POST /start/{id}, GET /cassandra-mem)
 ```
 
-**Crates:**
+**Look-aside caching.** The cache nodes never talk to the database. On a miss
+the client reads Cassandra and writes the value back to the key's L1 node. When
+the L1 node is unreachable, dual-ring and combined ask the key's backup node,
+which serves a replica only if it holds one; otherwise the client reads
+Cassandra and the value is not cached anywhere. Other strategies go straight to
+Cassandra in that case.
 
 | Crate | Role |
 |---|---|
-| `twin_ring_core` | Pluggable cache backends (`CacheBackend` trait + 5 impls), CSV logger, experiment output paths |
-| `twin_ring_node` | Cache node HTTP server (Actix-web) + Cassandra client + `/stats` + `/replicate` endpoints; control API |
-| `twin_ring_exp` | Experiment binaries + shared `metrics` module (StatsPoller, MetricsWriter, run_phase) |
+| `twin_ring_core` | Cache backends (`CacheBackend` trait + 5 strategies), key placement, output paths |
+| `twin_ring_node` | Cache node HTTP server (Actix-web, cache only); Docker control API |
+| `twin_ring_exp` | The experiment (`exp`), Cassandra calibration (`baseline_no_cache`), data `preload` |
+
+Each node serves `/stats` on its own single-worker metrics port so polling keeps working when
+the request-serving listener is saturated. `/stats` drains its counters: only the experiment
+runner should poll it.
 
 ---
 
-## Cache Strategies
+## Cache strategies
 
-Five interchangeable cache backends, selected per cluster via `--cache-strategy`:
-
-| Strategy | Flag | What it studies |
+| Strategy | `CACHE_STRATEGY` | What it studies |
 |---|---|---|
-| LRU (control) | `lru` | Baseline metastable behavior — uniform TTL, LRU eviction |
-| Dual-ring | `dual-ring` | Proactive hot-key replication to backup nodes. On failure, backup promotes its replicas into main cache — collapses miss storms. |
-| TTL-tiered | `ttl-tiered` | One shared LRU store. Cold (0–1 hits): TTL; Warm (2–7 hits): 2×TTL; Hot (8+ hits): 4×TTL. Deadlines are anchored to the last fill; replacements reset popularity. |
-| Leased | `leased` | Per-key fill lease: one request fetches Cassandra per key; concurrent requests receive a retryable response and do not query Cassandra. Prevents thundering-herd amplification. |
-| Combined | `combined` | Hot-key replication + access-count tier signal. Lease behavior is disabled pending a dedicated rewrite, so this is not yet an all-mitigations strategy. |
+| LRU (control) | `lru` | Baseline metastable behavior: fixed TTL, LRU eviction |
+| Dual-ring | `dual-ring` | Each node copies its hottest 5% of keys (`--hot-fraction`) to each key's backup node, which keeps them on disk (`--hot-store-dir`) and promotes one into RAM when asked. The client reads the backup only when the primary is unreachable |
+| TTL-tiered | `ttl-tiered` | One LRU store. 0–1 hits: TTL; 2–7 hits: 2×TTL; 8+ hits: 4×TTL, all measured from the original fill |
+| Leased | `leased` | Per-key fill lease: only the client holding the lease reads Cassandra and refills the cache; other clients missing the same key wait briefly and re-check the cache |
+| Combined | `combined` | All three together: per-key fill leases, T/2T/4T TTL promotion, and hot-key replication to the backup node |
 
-All five implement the same `CacheBackend` trait. Experiment binaries work over HTTP and never see the cache type directly.
+The strategy is chosen in two places that must agree: `CACHE_STRATEGY` on the nodes selects the
+cache, and `--strategy` on the runner labels the output. The runner checks `GET /strategy` on
+every node before measuring and aborts on a mismatch.
 
 ---
 
@@ -55,264 +70,196 @@ All five implement the same `CacheBackend` trait. Experiment binaries work over 
 
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/)
 - [Rust toolchain](https://rustup.rs/)
-- Node.js ≥ 18 (for the chart tool and dashboard)
+- Node.js ≥ 18 (chart tool and dashboard)
 
 ---
 
-## Running experiments end-to-end
+## Setup
 
-### Step 1 — Start the cluster
-
-**First time, or after wiping data** (runs schema init + preloads 100k keys into Cassandra):
+**First time, or after wiping data** (creates the schema and preloads 100k keys):
 
 ```bash
-docker compose -f docker/docker-compose-baseline.yml down -v
+docker compose -f docker/docker-compose-init.yml up --build
+# Wait for the preload service to exit successfully, then:
+docker compose -f docker/docker-compose-init.yml down
 docker compose -f docker/docker-compose-baseline.yml up --build -d
 ```
 
-**Subsequent runs** (reuses the existing volume — Cassandra data already there):
+The init stack gives Cassandra a larger profile (4 CPUs, 4 GB, 2 GB heap) for a fast preload.
+On a smaller Docker allocation, lower it:
+
+```bash
+INIT_CASSANDRA_CPUS=2 INIT_CASSANDRA_MEMORY_LIMIT=2g INIT_CASSANDRA_HEAP_SIZE=1G \
+PRELOAD_CONCURRENCY=128 docker compose -f docker/docker-compose-init.yml up --build
+```
+
+**Later runs** reuse the volume:
 
 ```bash
 docker compose -f docker/docker-compose-baseline.yml up -d
 ```
 
-Cassandra takes 60–90 seconds to start. The cache nodes and preload service wait automatically. Watch readiness with:
+Check the cluster:
 
 ```bash
-docker compose -f docker/docker-compose-baseline.yml logs -f cassandra-init
-# exits when schema and preload are done
-```
-
-Verify the cluster is healthy:
-
-```bash
-curl http://localhost:8001          # → "TwinRing node alive!"
+curl http://localhost:8001            # → "TwinRing node alive!"
+curl http://localhost:8001/strategy
 curl http://localhost:8001/get/key42
-curl http://localhost:9000/cassandra-mem
 ```
 
 ---
 
-### Step 2 — Choose a cache strategy and restart the cluster nodes
+## Running experiments
 
-The docker-compose file starts nodes with `--cache-strategy lru` by default. To test a different strategy, set `CACHE_STRATEGY` before bringing the cluster up, or edit the compose file. Each experiment binary must match the strategy the cluster is running.
+Each run uses one strategy and one scenario:
 
-For **dual-ring** or **combined**, the nodes also need `NODE_INDEX`, `CLUSTER_MEMBERS`, and `PEER_URLS` environment variables (already wired in docker-compose for those strategies). `CLUSTER_MEMBERS` is the shared consistent-hash membership snapshot, such as `0,1,2`; `CLUSTER_SIZE` remains a backwards-compatible default when it is absent. The experiment client uses the matching `TR_RING_MEMBERS` value.
+1. **Warmup**: offered rate ramps from 1,000 to the regular rate (default 7,000 req/s).
+2. **Regular work**: holds the regular rate. Its tail is the baseline, which must reach a 90% hit rate.
+3. **Disruption**: one of the scenarios below.
+4. **Observe**: regular load again. Recovery means three consecutive windows where every node
+   is back within the baseline's throughput, latency and error bounds.
 
----
-
-### Step 3 — Run the per-strategy experiment
-
-Each binary runs the full **warmup → fault_inject → observe** protocol autonomously — no separate baseline step needed.
-
-```bash
-# LRU control (cluster must be running --cache-strategy lru)
-cargo run -p twin_ring_exp --bin exp_lru
-
-# Dual-ring
-cargo run -p twin_ring_exp --bin exp_dual
-
-# TTL-tiered
-cargo run -p twin_ring_exp --bin exp_ttl
-
-# Leased
-cargo run -p twin_ring_exp --bin exp_leased
-
-# Combined (all three mitigations)
-cargo run -p twin_ring_exp --bin exp_combined
-```
-
-Each run writes two files to `experiment_results/runs/<date>/`:
-
-```
-lru_metastable_143022.csv              # per-window metrics (all phases)
-lru_metastable_143022_summary.json     # inline baseline + recovery timestamps
-```
-
-**Config via env vars** (all optional — defaults shown):
-
-```bash
-TR_WARMUP_SECS=60          # warmup phase duration
-TR_FAULT_DOWN_SECS=60      # how long node 1 stays down
-TR_FAULT_WORKERS=2000      # worker surge during fault
-TR_OBSERVE_SECS=120        # observe phase duration
-TR_KEY_SPACE=100000        # number of distinct keys
-TR_POLL_INTERVAL_SECS=5    # stats polling frequency
-TR_CASSANDRA_MEM_THRESHOLD_PCT=80.0
-```
-
----
-
-### Step 4 — Generate charts
-
-Install deps once:
-
-```bash
-cd charts && npm install
-```
-
-**Single run** — charts go into a subfolder named after the CSV:
-
-```bash
-node charts/chart.mjs --csv experiment_results/runs/2026-05-18/lru_metastable_143022.csv
-# → experiment_results/runs/2026-05-18/lru_metastable_143022/
-#     throughput.png
-#     cache_latency.png
-#     db_latency.png
-#     recovery_bands.png
-#     recovery_bar.png
-```
-
-**Cross-strategy comparison** — pass multiple `--csv` flags; charts go into a timestamped `comparison_HHMMSS/` folder:
-
-```bash
-node charts/chart.mjs \
-  --csv experiment_results/runs/2026-05-18/lru_metastable_143022.csv \
-  --csv experiment_results/runs/2026-05-18/dual-ring_metastable_143500.csv \
-  --csv experiment_results/runs/2026-05-18/ttl-tiered_metastable_144000.csv \
-  --csv experiment_results/runs/2026-05-18/leased_metastable_144500.csv \
-  --csv experiment_results/runs/2026-05-18/combined_metastable_145000.csv \
-  --out experiment_results/runs/2026-05-18/comparison/
-```
-
-**Charts produced:**
-
-| File | What it shows |
+| Scenario | Disruption |
 |---|---|
-| `throughput.png` | RPS (all nodes combined) over time; dashed lines at phase transitions |
-| `cache_latency.png` | `cache_p50_us` over time |
-| `db_latency.png` | `db_p50_us` over time — spikes mark Cassandra saturation |
-| `recovery_bands.png` | Horizontal state bands per strategy: red=down, yellow=degraded, green=recovered |
-| `recovery_bar.png` | Time-to-recovery in seconds per strategy (requires sidecar `_summary.json`) |
+| `overload` (default) | Raise the offered rate (default 20,000 req/s) |
+| `node-outage` | Raise the rate, stop one cache node, restart it after `TR_OUTAGE_SECS` |
+| `cache-flush` | Clear every node's cache (`POST /flush`), then raise the rate |
 
----
-
-### Optional: Legacy experiments
-
-These older binaries still work and don't require the per-strategy cluster:
+**All strategies, or a subset** (restarts the nodes with the right `CACHE_STRATEGY` and generates charts):
 
 ```bash
-# Find Cassandra's raw saturation point (no cache layer)
-cargo run -p twin_ring_exp --bin baseline_no_cache
-# → experiment_results/baseline_no_cache.json
-
-# Measure the healthy cached baseline (requires baseline.json to exist first)
-cargo run -p twin_ring_exp --bin baseline
-# → experiment_results/baseline.json
-
-# Original metastable experiment (reads baseline.json)
-cargo run -p twin_ring_exp --bin simple_metastable
-# → experiment_results/runs/<date>/simple_metastable_HHMMSS.csv
+./run_experiments.sh
+TR_SCENARIO=cache-flush ./run_experiments.sh lru dual-ring
 ```
 
----
+**Where the client runs.** `run_experiments.sh` runs the experiment client as the `runner`
+container on the Docker network, next to the nodes (`TR_RUNNER=docker`, the default). Running
+it on the Mac pushed every request through Docker Desktop's port forwarding, which stalled
+under load. Charts are drawn on the host afterwards. `RUNNER_CPUS` (default 4) caps the runner.
+On a laptop the local cache timeout is 50 ms, because Docker Desktop's VM occasionally freezes
+for tens of milliseconds; the 10 ms program default is meant for dedicated machines.
 
-### Optional: Dashboard
-
-Live charts, topology view, config panel, and runs browser:
+**One strategy by hand.** Both sides must be set:
 
 ```bash
-bash dashboard/run.sh
-# → http://localhost:5173
+CACHE_STRATEGY=dual-ring docker compose -f docker/docker-compose-baseline.yml \
+  up -d cache_node_1 cache_node_2 cache_node_3
+cargo run -p twin_ring_exp --bin exp --release -- --strategy dual-ring --scenario overload
 ```
 
-The dashboard can also launch experiment binaries and stream their output live. All 5 per-strategy experiments appear in the registry picker.
+**Repeated trials:** `scripts/run_cache_flush_replicates.sh` runs conclusive cache-flush trials
+for each strategy. Its logs go to `experiment_results/batches/`.
 
----
+### Settings
 
-## Experiment Protocol
+All settings are optional `TR_*` environment variables. The main ones:
 
-Each per-strategy experiment (`exp_lru`, `exp_dual`, etc.) runs three phases:
-
-**Phase 1 — WARMUP (default 60s)**
-Workers ramp from 15 to 150 (+15 every 10s). Caches fill via Zipfian access (s=0.95 over 100k keys). The last 20s of this phase is used as the **inline baseline** — median `cache_p50`, median `db_p50`, mean `hit_rate`, mean `throughput_rps`.
-
-**Phase 2 — FAULT_INJECT (default 60s)**
-Node 1 is killed. Workers surge to 2,000. Node 1 stays down for the full window (multiple TTL cycles), forcing nodes 2+3 to decay via TTL expiry. The Cassandra memory threshold is monitored; if it hits 80%, the fault phase drains out the remainder of the window.
-
-**Phase 3 — OBSERVE (default 120s)**
-Node 1 restarts cold. All three nodes are cold simultaneously. Recovery state is tracked per polling window:
-- **down**: `db_errors > 0` AND `hit_rate < 0.30`
-- **degraded**: `hit_rate < baseline − 0.20` OR `db_p50 > baseline × 3`
-- **recovered**: `hit_rate ≥ baseline − 0.10` AND `db_p50 ≤ baseline × 2`
-
-First-transition timestamps are latched (not reset on dip back into degraded). `time_to_recovery_secs` is written to the sidecar JSON.
-
-**Metastable verdict**: `db_p50_ratio ≥ 20×` AND `hit_rate drop ≥ 30pp`
-
----
-
-## Key Design Decisions
-
-**Key-based routing (not shard-based)**
-Each key maps to a primary node via `key % 6` (6 virtual slots, 2 per node). The key itself determines routing — any worker can send any key. On node failure, traffic fails over to the next node in the slot's failover order.
-
-**Failover on connection error only, not on 503**
-HTTP 503 = node alive but Cassandra is slow → worker stays on the same node (preserves locality during slowdowns). TCP error = node truly down → try next in failover order.
-
-**`cache_p50` as the metastable signal, not `cache_p99`**
-At ≥90% hit rate, `cache_p50` is almost always a cache hit (~1ms). During metastable failure at ~60% hit rate, `cache_p50` flips to miss latency (~50ms+). Ratio: 50×+, well above the 20× threshold. `cache_p99` is already dominated by miss latency at baseline, giving only 2–3× during failure.
-
-**Inline baseline (no external baseline.json)**
-Each experiment measures its own warmup tail and computes baseline metrics inline. No separate pre-run step required.
-
-**300ms driver timeout (apples-to-apples)**
-Same timeout in both the cache node and `baseline_no_cache`. When Cassandra takes >300ms, the driver returns `Err` → `DbResult::Error` → HTTP 503.
-
-**REQUEST_TIMEOUT_MS (4000ms) > driver timeout (300ms)**
-Prevents the experiment client (reqwest) from timing out before the node returns its 503. If reqwest times out first, the worker sees a connection error and incorrectly fails over.
-
----
-
-## Experiment Metrics (CSV columns)
-
-Each row = one polling window (default 5s) from one node:
-
-| Column | Description |
-|---|---|
-| `timestamp_ms` | Unix timestamp in milliseconds |
-| `phase` | `warmup`, `fault_inject`, or `observe` |
-| `node` | Node URL (e.g. `http://localhost:8001`) |
-| `hits` / `misses` | Cache hits and misses in this window |
-| `db_hits` / `db_not_found` / `db_errors` | Cassandra outcomes — `db_errors` spiking = saturation = metastable signal |
-| `hit_rate` | `hits / (hits + misses)` |
-| `throughput_rps` | Total GET requests per second |
-| `db_call_rate` | Cassandra queries per second — spikes when cache is cold |
-| `cache_p50_us` / `cache_p99_us` | Full request latency percentiles (µs) |
-| `db_p50_us` / `db_p99_us` | Cassandra query latency percentiles (µs) |
-| `live_entries` | Non-expired entries currently in the cache |
-
----
-
-## Infrastructure Config
-
-| Setting | Value | Why |
+| Variable | Default | Meaning |
 |---|---|---|
-| Cache TTL | 30s | Short enough to decay during 60s fault window; long enough for ≥90% hit rate |
-| max-entries per node | 33,000 | ~33k keys/node across 100k keyspace with 3 nodes |
-| Driver timeout | 300ms | `Err` when Cassandra slow → `db_error` counted; same in cache node and no-cache baseline |
-| Cassandra `concurrent_reads` | 4 | Limits read thread pool — saturates under fault load |
-| Cassandra heap | 256M / 128M new | GC pressure → slower queries under load |
-| Fault workers | 2,000 | Pushes Cassandra past the saturation point found in `baseline_no_cache` |
+| `TR_SCENARIO` | `overload` | `overload`, `node-outage`, `cache-flush` |
+| `TR_REGULAR_RPS` / `TR_OVERLOAD_RPS` | 7000 / 20000 | Offered request rates |
+| `TR_WARMUP_SECS` / `TR_REGULAR_WORK_SECS` / `TR_OBSERVE_SECS` | 90 / 90 / 180 | Phase lengths |
+| `TR_BASELINE_WINDOW_SECS` | 60 | Tail of regular work used as the baseline |
+| `TR_KEY_SPACE` | 100000 | Distinct keys (must match the preload) |
+| `TR_ZIPF_EXPONENT` | 1.40 | Key skew for warmup, regular work and observe |
+| `TR_FAULT_ZIPF_EXPONENT` | = `TR_ZIPF_EXPONENT` | Key skew during the fault; near 0 is almost uniform |
+| `TR_FAULT_KEY_OFFSET` | 0 | Shift the hot keys during the fault |
+| `TR_KEY_DISTRIBUTION` | `cohort-zipf` | Or `scrambled-zipf`: a mixture of hashed Zipf components |
+| `TR_SCRAMBLED_ZIPF_COMPONENTS` | 10 | Number of components for `scrambled-zipf` |
+| `TR_OUTAGE_NODE` / `TR_OUTAGE_SECS` | 1 / 60 | Node-outage target and duration |
+| `TR_OUTAGE_PRIMARY_FRACTION` | 1.0 | Share of outage traffic aimed at the stopped node's keys |
+| `TR_MAX_IN_FLIGHT` | 12000 | Requests above this are recorded as shed |
+| `TR_CASSANDRA_ENDPOINT` | `127.0.0.1:9042` | Cassandra the client reads on a miss |
+| `TR_DB_TIMEOUT_MS` / `TR_DB_SESSIONS` | 120 / 3 | Client database deadline and connections |
+| `TR_LEASE_WAIT_MS` | 10 | Pause before re-checking a key another client is filling |
+| `TR_CACHE_TIMEOUT_MS` | 10 (50 via `run_experiments.sh`) | Deadline for every request to a cache node |
+| `TR_CACHE_TIMEOUT_AS_MISS` | true | Fail open: a cache timeout counts as a miss and the client reads Cassandra |
+| `TR_RUNNER` | `docker` | `run_experiments.sh`: run the client in a container (`docker`) or on this machine (`host`) |
+
+The full list, with validation, is in `crates/twin_ring_exp/src/experiment/settings.rs`.
+
+### Outputs
+
+Each run writes to `experiment_results/runs/<date>/` (not committed):
+
+```
+<strategy>_<scenario>_<time>.csv                 per-node, per-window metrics
+<strategy>_<scenario>_<time>_summary.json        settings, baseline, recovery outcome
+<strategy>_<scenario>_<time>_measurements.jsonl  every measurement round, flushed as it arrives
+```
+
+Read the summary sidecar for the outcome rather than recomputing it from the CSV.
 
 ---
 
-## Common Issues
+## Charts
 
-**Cassandra takes too long to start**
-Cassandra takes 60–90 seconds. The `cassandra-init` service waits automatically via `depends_on: condition: service_healthy`.
-
-**Start fresh (wipe Cassandra data)**
 ```bash
-docker compose -f docker/docker-compose-baseline.yml down -v
-docker compose -f docker/docker-compose-baseline.yml up --build -d
+cd charts && npm install   # once; needs Cairo: brew install cairo pango pkg-config
+
+node charts/chart.mjs --csv experiment_results/runs/<date>/<run>.csv
+# Compare strategies (same scenario only):
+node charts/chart.mjs --csv <lru>.csv --csv <dual-ring>.csv --out <dir>
 ```
 
-**Port already in use**
+Produces `throughput`, `client_load`, `client_latency`, `cache_latency`, `db_latency`,
+`hit_rate`, `db_errors`, `db_load` (database reads split into "after a cache miss" and
+"during failover"), `metrics_staleness` and `recovery_bar` (goodput relative to baseline
+over the observe phase) as PNGs.
+
+Database metrics are measured by the client. In the per-node CSV, a node's `db_*` columns
+are the client's database reads for keys whose L1 primary is that node; the database charts
+use the client's totals instead, which also cover a stopped node's keys.
+
+---
+
+## Cassandra calibration
+
+Measure the constrained Cassandra directly, without caches, before choosing new rates:
+
 ```bash
-lsof -i :8001
-kill <PID>
+cargo run -p twin_ring_exp --bin baseline_no_cache --release
 ```
 
-**`canvas` native build fails (chart tool)**
-The chart tool requires Cairo. Install with: `brew install cairo pango pkg-config`
+Rerun it after changing Cassandra CPU, memory, heap, timeout or concurrency.
+
+---
+
+## Dashboard
+
+```bash
+bash dashboard/run.sh   # → http://localhost:5173
+```
+
+Live charts, a run launcher and a past-runs browser. It tails the run's CSV and never polls `/stats`.
+
+---
+
+## Tests
+
+```bash
+cargo test --workspace
+cargo test -p twin_ring_core cache_lru   # one strategy's in-memory tests
+```
+
+---
+
+## Infrastructure defaults (`docker/docker-compose-baseline.yml`)
+
+| Setting | Value |
+|---|---|
+| Cache TTL / max entries per node | 10s / 25,000 |
+| Cache node limits | 1 CPU, `CACHE_NODE_MEMORY_LIMIT` (512m) |
+| Client → Cassandra driver timeout | 120ms |
+| Cassandra | 1 CPU, 1 GB, 256M heap, `concurrent_reads=2`, `read_request_timeout=100ms` |
+
+Cassandra limits can be overridden with `CASSANDRA_CPUS`, `CASSANDRA_MEMORY_LIMIT`,
+`CASSANDRA_CONCURRENT_READS`, `CASSANDRA_READ_TIMEOUT_MS` and `CASSANDRA_NATIVE_TRANSPORT_THREADS`.
+
+---
+
+## Common issues
+
+- **Cassandra is slow to start**: allow 60–90s; dependent services wait for its health check.
+- **Start fresh**: `docker compose -f docker/docker-compose-baseline.yml down -v`, then repeat Setup.
+- **Port in use**: `lsof -i :8001`.

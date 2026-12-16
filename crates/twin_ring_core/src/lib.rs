@@ -8,7 +8,7 @@ pub mod experiment_path;
 pub mod metrics;
 
 pub use cache_backend::CacheBackend;
-pub use cache_combined::{CombinedCache, CombinedLookup};
+pub use cache_combined::{CombinedCache, CombinedLease, CombinedLookup};
 pub use cache_dual_ring::{
     DualRing, DualRingCache, KeyPlacement, ReplicateEntry, ReplicatePayload, ReplicateStats,
     ServerIndex,

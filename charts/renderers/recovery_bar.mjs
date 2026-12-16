@@ -2,46 +2,64 @@ import * as fs from "fs";
 import * as path from "path";
 import { STRATEGY_COLORS } from "../lib/load_csv.mjs";
 import { getCanvas } from "../lib/canvas.mjs";
-import { recoverySummary } from "../lib/recovery_summary.mjs";
 
-/** First sustained recovery time, with the runner's final outcome under each bar. */
+// Despite the historical filename, this is now a recovery trajectory: the
+// question is whether regular service returns and remains there, not when the
+// first three acceptable windows happened to occur.
 export async function renderRecoveryBar(strategies, summaries, outDir) {
-  if (!strategies.some(s => summaries[s] != null)) {
-    console.log("  ⚠ recovery_bar.png skipped — no sidecar summaries found");
-    return;
+  const datasets = [];
+  for (const strategy of strategies) {
+    const summary = summaries[strategy];
+    const measurements = summary?.measurements;
+    const baseline = Number(summary?.baseline_successful_rps);
+    const start = Number(summary?.recovery_started_ms);
+    if (!Array.isArray(measurements) || !measurements.length || !baseline || !start) continue;
+    const assessments = new Map((summary.assessments ?? []).map(a => [a.timestamp_ms, a.state]));
+    const observation = measurements.filter(m => m.timestamp_ms >= start && m.client?.total && m.duration_secs > 0);
+    const points = observation.map(m => ({
+      x: (m.timestamp_ms - start) / 1000,
+      y: (Number(m.client.total.successful) / Number(m.duration_secs)) / baseline,
+    }));
+    datasets.push({
+      label: `${strategy} goodput / baseline`,
+      data: points,
+      borderColor: STRATEGY_COLORS[strategy] ?? "#888",
+      backgroundColor: "transparent",
+      borderWidth: 2,
+      pointRadius: 0,
+      spanGaps: false,
+    });
+    const unknown = observation
+      .filter(m => assessments.get(m.timestamp_ms) === "unknown")
+      .map(m => ({ x: (m.timestamp_ms - start) / 1000, y: 0 }));
+    if (unknown.length) datasets.push({
+      label: `${strategy} missing evidence`, data: unknown, showLine: false,
+      pointRadius: 3, pointStyle: "crossRot", borderColor: "#f59e0b", backgroundColor: "#f59e0b",
+    });
   }
-  const results = strategies.map(s => recoverySummary(summaries[s]));
-  const canvas = getCanvas(Math.max(800, strategies.length * 240), 500);
+  if (!datasets.length) return;
+  const horizon = Math.max(...datasets.flatMap(d => d.data.map(p => p.x)));
+  for (const [label, y, color, dash] of [
+    ["regular baseline", 1.0, "#16a34a", []],
+    ["recovery threshold", 0.9, "#dc2626", [6, 4]],
+  ]) datasets.push({ label, data: [{x: 0, y}, {x: horizon, y}], borderColor: color, borderDash: dash, borderWidth: 1.5, pointRadius: 0 });
   const config = {
-    type: "bar",
-    data: {
-      labels: strategies.map((s, i) => [s, results[i].status,
-        ...(results[i].relapses ? [`${results[i].relapses} relapse(s)`] : []),
-        results[i].seconds === null ? "No measured recovery time" : `${results[i].seconds.toFixed(1)}s`]),
-      datasets: [{
-        label: "First recovery confirmation (seconds)",
-        data: results.map(r => r.seconds),
-        backgroundColor: strategies.map(s => STRATEGY_COLORS[s] ?? "#888"),
-        borderWidth: 0,
-      }],
-    },
+    type: "line",
+    data: { datasets },
     options: {
       animation: false,
       plugins: {
-        title: { display: true, text: "First recovery confirmation and final outcome" },
-        subtitle: { display: true, text: "Empty bar = no measured recovery time; see outcome below" },
-        legend: { display: false },
-        tooltip: { callbacks: { label: ctx => `${results[ctx.dataIndex].status}: ${ctx.raw}s` } },
+        title: { display: true, text: "Recovery trajectory: sustained return to regular goodput" },
+        subtitle: { display: true, text: "Green = regular baseline; red = 90% recovery threshold; crosses = missing node evidence" },
+        legend: { position: "top" },
       },
       scales: {
-        x: { ticks: { autoSkip: false, maxRotation: 0 } },
-        y: { title: { display: true, text: "Seconds after recovery observation reference" },
-          beginAtZero: true, suggestedMax: Math.max(10, ...results.map(r => r.seconds ?? 0)) },
+        x: { type: "linear", title: { display: true, text: "Seconds after regular load returned" } },
+        y: { title: { display: true, text: "Successful reads / regular baseline" }, beginAtZero: true, suggestedMax: 1.1 },
       },
     },
   };
-  const buf = await canvas.renderToBuffer(config);
   const outPath = path.join(outDir, "recovery_bar.png");
-  fs.writeFileSync(outPath, buf);
+  fs.writeFileSync(outPath, await getCanvas(1200, 500).renderToBuffer(config));
   console.log(`  ✓ ${outPath}`);
 }

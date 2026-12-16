@@ -56,7 +56,7 @@ impl Strategy {
 
 #[derive(Parser, Debug)]
 #[command(
-    about = "Metastable failure experiment: warmup → regular work → overload or node outage → recovery observation",
+    about = "Metastable failure experiment: warmup → regular work → disruption → recovery observation",
     long_about = None,
 )]
 struct Args {

@@ -171,6 +171,14 @@ impl CacheBackend for TtlTieredCache {
         let mut state = self.state.lock().unwrap();
         state.evict_expired(Instant::now());
     }
+
+    fn clear(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        let count = state.entries.len();
+        state.entries.clear();
+        state.lru_order.clear();
+        count
+    }
 }
 
 #[cfg(test)]

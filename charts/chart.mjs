@@ -12,8 +12,8 @@
  *     --csv .../dual-ring_metastable_143500.csv \
  *     --out .../comparison/
  *
- * Produces: throughput.png, client_load.png (fixed-rate runs), cache_latency.png,
- * db_latency.png, hit_rate.png, db_errors.png, recovery_bar.png
+ * Produces: throughput.png, client_load.png, client_latency.png, cache_latency.png,
+ * db_latency.png, hit_rate.png, db_errors.png, db_load.png, metrics_staleness.png, recovery_bar.png (recovery trajectory)
  */
 
 import * as fs   from "fs";
@@ -24,10 +24,13 @@ import { validateComparableRuns } from "./lib/scenarios.mjs";
 import { pivot }       from "./lib/pivot.mjs";
 import { renderThroughput }   from "./renderers/throughput.mjs";
 import { renderClientLoad }   from "./renderers/client_load.mjs";
+import { renderClientLatency } from "./renderers/client_latency.mjs";
 import { renderCacheLatency } from "./renderers/cache_latency.mjs";
 import { renderDbLatency }    from "./renderers/db_latency.mjs";
 import { renderHitRate }      from "./renderers/hit_rate.mjs";
 import { renderDbErrors }     from "./renderers/db_errors.mjs";
+import { renderDbLoad }       from "./renderers/db_load.mjs";
+import { renderMetricsStaleness } from "./renderers/metrics_staleness.mjs";
 import { renderRecoveryBar }  from "./renderers/recovery_bar.mjs";
 
 // ── Parse CLI args ─────────────────────────────────────────────────────────────
@@ -98,8 +101,8 @@ for (const { strategy, summary } of datasets) {
 
 // ── Pivot ──────────────────────────────────────────────────────────────────────
 
-const { bySecond, faultStart, faultEnd, strategies } = pivot(datasets);
-console.log(`\n   Elapsed range: 0 – ${Math.max(...bySecond.keys())}s`);
+const { bySecond, faultStart, faultEnd, runEnd, strategies } = pivot(datasets);
+console.log(`\n   Elapsed range: 0 – ${runEnd}s`);
 console.log(`   Strategies:    ${strategies.join(", ")}`);
 if (faultStart !== null) console.log(`   Fault window:  ${faultStart}s – ${faultEnd ?? "?"}s`);
 
@@ -107,12 +110,15 @@ if (faultStart !== null) console.log(`   Fault window:  ${faultStart}s – ${fau
 
 console.log("\nRendering...");
 
-await renderThroughput(bySecond, faultStart, faultEnd, strategies, summaries, outDir);
-await renderClientLoad(faultStart, faultEnd, strategies, summaries, outDir);
-await renderCacheLatency(bySecond, faultStart, faultEnd, strategies, summaries, outDir);
-await renderDbLatency(bySecond, faultStart, faultEnd, strategies, summaries, outDir);
-await renderHitRate(bySecond, faultStart, faultEnd, strategies, summaries, outDir);
-await renderDbErrors(bySecond, faultStart, faultEnd, strategies, summaries, outDir);
+await renderThroughput(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir);
+await renderClientLoad(faultStart, faultEnd, runEnd, strategies, summaries, outDir);
+await renderClientLatency(faultStart, faultEnd, runEnd, strategies, summaries, outDir);
+await renderCacheLatency(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir);
+await renderDbLatency(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir);
+await renderHitRate(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir);
+await renderDbErrors(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir);
+await renderDbLoad(faultStart, faultEnd, runEnd, strategies, summaries, outDir);
+await renderMetricsStaleness(faultStart, faultEnd, runEnd, strategies, summaries, outDir);
 await renderRecoveryBar(strategies, summaries, outDir);
 
 console.log(`\n✅ Done. ${outDir}`);

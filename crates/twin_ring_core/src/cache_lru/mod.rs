@@ -109,6 +109,13 @@ impl LruState {
         }
         expired
     }
+
+    fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        self.lru_order.clear();
+        count
+    }
 }
 
 /// A thread-safe LRU cache with fixed TTL and optional operation logging.
@@ -197,6 +204,10 @@ impl LruCache {
             }
         }
     }
+
+    pub fn clear(&self) -> usize {
+        self.state.lock().unwrap().clear()
+    }
 }
 
 impl CacheBackend for LruCache {
@@ -214,6 +225,9 @@ impl CacheBackend for LruCache {
     }
     fn evict_expired(&self) {
         self.evict_expired()
+    }
+    fn clear(&self) -> usize {
+        self.clear()
     }
 }
 

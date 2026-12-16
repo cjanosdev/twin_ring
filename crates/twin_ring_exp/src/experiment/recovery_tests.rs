@@ -1,6 +1,6 @@
 use super::super::workload::{ClientSample, RequestWindow};
 use super::*;
-use crate::measurements::{NodeStatsResponse, NodeWindow};
+use crate::measurements::{CassandraSentinelProbe, NodeStatsResponse, NodeWindow};
 
 fn baseline() -> Baseline {
     Baseline {
@@ -25,6 +25,37 @@ fn baseline() -> Baseline {
 
 fn round(sequence: u64, phase: &str) -> MeasurementRound {
     let timestamp_ms = sequence as u128 * 5000;
+    // One healthy look-aside window per key partition: 450 L1 hits, 50 misses
+    // that the client read from the database and wrote back to L1.
+    let requests = RequestWindow {
+        offered: 500,
+        admitted: 500,
+        shed: 0,
+        successful: 500,
+        http_errors: 0,
+        transport_errors: 0,
+        db_failed_reads: 0,
+        not_found_reads: 0,
+        lease_timeouts: 0,
+        slow_completed: 0,
+        completed_latency_p95_us: Some(2000),
+        success_latency_p95_us: Some(2000),
+        l1_hits: 450,
+        backup_hits: 0,
+        backup_misses: 0,
+        db_after_l1_miss: 50,
+        db_after_failover: 0,
+        db_hits: 50,
+        db_not_found: 0,
+        db_errors: 0,
+        db_p50_us: Some(500),
+        db_p99_us: Some(1000),
+        lease_waits: 0,
+        cache_timeouts: 0,
+        fills_installed: 50,
+        fills_rejected: 0,
+        fills_failed: 0,
+    };
     let nodes = NODES
         .iter()
         .map(|node| {
@@ -35,16 +66,16 @@ fn round(sequence: u64, phase: &str) -> MeasurementRound {
                     l2_hits: 0,
                     misses: 50,
                     backup_misses: 0,
-                    backup_db_calls: 0,
-                    db_hits: 50,
-                    db_not_found: 0,
-                    db_errors: 0,
+                    lease_held: 0,
+                    cache_fills: 50,
+                    fills_rejected: 0,
+                    active_requests: 0,
+                    oldest_request_age_us: None,
                     cache_p50_us: 100,
                     cache_p99_us: 2000,
-                    db_p50_us: 500,
-                    db_p99_us: 1000,
-                    live_entries: 1000,
+                    live_entries: Some(1000),
                 },
+                &requests,
                 node.to_string(),
                 phase.to_string(),
                 5.0,
@@ -53,15 +84,6 @@ fn round(sequence: u64, phase: &str) -> MeasurementRound {
             w
         })
         .collect();
-    let requests = RequestWindow {
-        offered: 500,
-        admitted: 500,
-        shed: 0,
-        successful: 500,
-        http_errors: 0,
-        transport_errors: 0,
-        success_latency_p95_us: Some(2000),
-    };
     MeasurementRound {
         sequence,
         started_ms: timestamp_ms - 5000,
@@ -73,6 +95,8 @@ fn round(sequence: u64, phase: &str) -> MeasurementRound {
             in_flight: 0,
             prior_phase_in_flight: 0,
             prior_phase_finished: 0,
+            active_db_calls: 0,
+            oldest_db_call_age_us: None,
             by_primary: vec![requests.clone(); 3],
             total: RequestWindow {
                 offered: 1500,
@@ -82,6 +106,13 @@ fn round(sequence: u64, phase: &str) -> MeasurementRound {
             },
         },
         missing_nodes: Vec::new(),
+        probes: Vec::new(),
+        cassandra_pressure: None,
+        cassandra_sentinel: CassandraSentinelProbe {
+            available: true,
+            success: true,
+            elapsed_us: Some(1_000),
+        },
         unaligned_nodes: Vec::new(),
         aligned: true,
         phase_consistent: true,
@@ -215,7 +246,7 @@ fn missing_nodes_break_a_streak_even_when_other_nodes_are_healthy() {
     t.observe(&round(3, "observe"));
     let mut missing = round(4, "observe");
     missing.nodes.pop();
-    missing.missing_nodes.push(NODES[2].into());
+    missing.missing_nodes.push(NODES[2].clone());
     t.observe(&missing);
     assert_eq!(t.outcome(20_000), RunOutcome::Inconclusive);
     t.observe(&round(5, "observe"));
@@ -531,8 +562,8 @@ fn warmup_reads_cannot_become_part_of_the_regular_baseline() {
 fn outage_round(sequence: u64, node: usize) -> MeasurementRound {
     let mut w = round(sequence, "node_outage");
     w.nodes.retain(|row| row.node != NODES[node]);
-    w.missing_nodes.push(NODES[node].into());
-    w.unaligned_nodes.push(NODES[node].into());
+    w.missing_nodes.push(NODES[node].clone());
+    w.unaligned_nodes.push(NODES[node].clone());
     w.aligned = false;
     w
 }
@@ -543,7 +574,7 @@ fn outage_tracker(node: usize) -> RecoveryTracker {
         RecoveryCriteria::default(),
         15.0,
         Scenario::NodeOutage,
-        NODES[node].into(),
+        NODES[node].clone(),
     )
 }
 
@@ -559,7 +590,7 @@ fn the_selected_stopped_node_is_expected_but_another_missing_node_is_not() {
         let other = (node + 1) % 3;
         let mut w = outage_round(2, node);
         w.nodes.retain(|row| row.node != NODES[other]);
-        w.missing_nodes.push(NODES[other].into());
+        w.missing_nodes.push(NODES[other].clone());
         t.observe(&w);
         assert_eq!(t.assessments.last().unwrap().state, WindowState::Unknown);
     }
@@ -593,7 +624,7 @@ fn after_restart_all_three_nodes_and_fresh_counters_are_required() {
     assert_eq!(t.assessments.last().unwrap().state, WindowState::Unknown);
     let mut first_poll = round(3, "observe");
     first_poll.aligned = false;
-    first_poll.unaligned_nodes.push(NODES[0].into());
+    first_poll.unaligned_nodes.push(NODES[0].clone());
     t.observe(&first_poll);
     assert_eq!(t.assessments.last().unwrap().state, WindowState::Unknown);
     assert_eq!(t.first_recovered_ms, None);
@@ -603,7 +634,7 @@ fn after_restart_all_three_nodes_and_fresh_counters_are_required() {
 fn surviving_nodes_must_have_aligned_measurements_during_the_outage() {
     let mut t = outage_tracker(0);
     let mut w = outage_round(1, 0);
-    w.unaligned_nodes.push(NODES[1].into());
+    w.unaligned_nodes.push(NODES[1].clone());
     t.observe(&w);
     assert_eq!(t.assessments.last().unwrap().state, WindowState::Unknown);
 }
@@ -748,6 +779,7 @@ fn diagnostics_preserve_complete_client_measurements_before_the_run_finishes() {
         .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["settings"]["regular_rps"], cfg.regular_rps);
+    assert_eq!(lines[0]["key_distribution"], "cohort-zipf");
     assert_eq!(
         lines[1]["measurement"]["client"]["by_primary"][0]["successful"],
         500
@@ -770,6 +802,7 @@ fn diagnostics_preserve_complete_client_measurements_before_the_run_finishes() {
         serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
     assert_eq!(report["run_status"], "aborted");
     assert_eq!(report["outcome"], "inconclusive");
+    assert_eq!(report["key_distribution"], "cohort-zipf");
     assert!(report["time_to_recovery_secs"].is_null());
     assert!(
         report["error"]
@@ -795,6 +828,8 @@ fn completed_summary_records_the_baseline_and_recovery_reference_methods() {
         recovery_started_ms: 0,
         regular_load_restored_ms: Some(0),
         outage_events: &OutageEvents::default(),
+        cache_flush_ms: None,
+        cache_flush_nodes: None,
         outcome: t.outcome(0),
         measurements: &[],
     });
@@ -805,6 +840,7 @@ fn completed_summary_records_the_baseline_and_recovery_reference_methods() {
         "complete_fixed_rate_regular_work_and_basic_service_health_v2"
     );
     assert_eq!(report["workload_model"], "fixed_arrival_rate_v1");
+    assert_eq!(report["key_distribution"], "cohort-zipf");
     assert_eq!(
         report["recovery_threshold_reference"],
         "observed_regular_work_bounds_v1"

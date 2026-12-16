@@ -70,9 +70,9 @@ fn quality_problem(
     {
         return Some("measurement interval missing or too long".into());
     }
-    let expected_nodes: Vec<_> = NODES
+    let expected_nodes: Vec<&str> = NODES
         .iter()
-        .copied()
+        .map(String::as_str)
         .filter(|node| Some(*node) != expected_missing)
         .collect();
     let missing_is_expected = match expected_missing {
@@ -205,7 +205,7 @@ impl Baseline {
                     "baseline has no successful reads for {node}"
                 );
                 successful += requests.successful;
-                request_errors += requests.http_errors + requests.transport_errors;
+                request_errors += requests.failed();
                 offered += requests.offered;
                 shed += requests.shed;
                 successful_rates.push(requests.successful as f64 / round.duration_secs);
@@ -477,7 +477,7 @@ impl RecoveryTracker {
     ) -> Self {
         let mut tracker = Self::new(baseline, criteria, max_window_secs);
         tracker.scenario = scenario;
-        tracker.outage_node = (scenario != Scenario::Overload).then_some(outage_node);
+        tracker.outage_node = (scenario == Scenario::NodeOutage).then_some(outage_node);
         tracker
     }
 
@@ -496,7 +496,7 @@ impl RecoveryTracker {
     pub fn observe(&mut self, round: &MeasurementRound) {
         let during_disruption = match round.phase.as_str() {
             "overload" => true,
-            "node_outage" => self.scenario != Scenario::Overload,
+            "node_outage" => self.scenario == Scenario::NodeOutage,
             _ => false,
         };
         if !during_disruption && round.phase != "observe" {
@@ -646,6 +646,9 @@ impl RecoveryTracker {
             } else if self.unknown_windows == 0
                 && match self.scenario {
                     Scenario::Overload => {
+                        self.overload_valid_windows >= self.criteria.consecutive_windows
+                    }
+                    Scenario::CacheFlush => {
                         self.overload_valid_windows >= self.criteria.consecutive_windows
                     }
                     Scenario::NodeOutage => {

@@ -5,7 +5,7 @@ import { STRATEGY_COLORS } from "../lib/load_csv.mjs";
 import { buildAnnotations } from "../lib/annotations.mjs";
 import { getCanvas } from "../lib/canvas.mjs";
 
-export async function renderHitRate(bySecond, faultStart, faultEnd, strategies, summaries, outDir) {
+export async function renderHitRate(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir) {
   const { datasets } = extractSeries(bySecond, strategies, "hit_rate");
 
   // Convert 0–1 hit_rate to percentage
@@ -49,7 +49,7 @@ export async function renderHitRate(bySecond, faultStart, faultEnd, strategies, 
         annotation: { annotations },
       },
       scales: {
-        x: { type: "linear", title: { display: true, text: "Elapsed seconds" } },
+        x: { type: "linear", max: runEnd, title: { display: true, text: "Elapsed seconds" } },
         y: {
           title: { display: true, text: "Hit rate (%)" },
           min: 0, max: 100,
