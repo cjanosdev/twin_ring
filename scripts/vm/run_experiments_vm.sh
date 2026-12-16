@@ -73,7 +73,7 @@ print(json.dumps(dict(line.rstrip("\n").split("=", 1) for line in sys.stdin), in
     "printf '{\"hostname\": \"%s\", \"kernel\": \"%s\", \"package\": \"%s\", \"settings\": \"%s\"}' \
       \"\$(hostname)\" \"\$(uname -r)\" \
       \"\$(dpkg-query -W -f='\${Version}' cassandra 2>/dev/null || nodetool version 2>/dev/null | sed -n 's/^ReleaseVersion: //p' || echo unknown)\" \
-      \"\$(grep -E '^(concurrent_reads|concurrent_writes|read_request_timeout|native_transport_max_threads|rpc_address|listen_address):' /etc/cassandra/cassandra.yaml | tr '\n' ';' | tr -d '\"')\"")
+      \"\$(grep -E '^(concurrent_reads|concurrent_writes|concurrent_compactors|read_request_timeout|native_transport_max_threads|rpc_address|listen_address):' /etc/cassandra/cassandra.yaml | tr '\n' ';' | tr -d '\"') cpu_quota: \$(systemctl show cassandra -p CPUQuotaPerSecUSec --value); jvm: \$(ps -o args= -C java | grep -oE -- '-Xm[xsn][0-9]+[mMgG]' | sort -u | tr '\n' ' ')\"")
   cat > "$out" <<EOF
 {
   "deployment": "vm",
