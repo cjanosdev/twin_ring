@@ -15,10 +15,40 @@ pub fn print_window(w: &MeasurementRound) {
     let goodput = w.client.total.successful as f64 / w.duration_secs;
     let offered = w.client.total.offered as f64 / w.duration_secs;
     let admitted = w.client.total.admitted as f64 / w.duration_secs;
-    let db_results_per_sec: f64 =
-        w.nodes.iter().map(|node| node.db_hits).sum::<u64>() as f64 / w.duration_secs;
+    // Database reads are the client's (look-aside), counted across every
+    // partition, including the keys of a node that is currently stopped.
+    let client = &w.client.total;
+    let db_reads_per_sec = client.db_calls() as f64 / w.duration_secs;
+    let db_after_miss_per_sec = client.db_after_l1_miss as f64 / w.duration_secs;
+    let db_after_failover_per_sec = client.db_after_failover as f64 / w.duration_secs;
     let fills_per_sec: f64 =
         w.nodes.iter().map(|node| node.cache_fills).sum::<u64>() as f64 / w.duration_secs;
+    let active_requests: u64 = w.nodes.iter().map(|node| node.active_requests).sum();
+    let active_db_calls = w.client.active_db_calls;
+    let oldest_request = w
+        .nodes
+        .iter()
+        .filter_map(|node| node.oldest_request_age_us)
+        .max()
+        .map_or_else(|| "unobserved".into(), |v| format!("{v}µs"));
+    let oldest_db_call = w
+        .client
+        .oldest_db_call_age_us
+        .map_or_else(|| "unobserved".into(), |v| format!("{v}µs"));
+    let sentinel = w.cassandra_sentinel.elapsed_us.map_or_else(
+        || "unavailable".into(),
+        |v| {
+            format!(
+                "{}:{}µs",
+                if w.cassandra_sentinel.success {
+                    "ok"
+                } else {
+                    "error"
+                },
+                v
+            )
+        },
+    );
     let cassandra_pressure = w.cassandra_pressure.as_ref().map_or_else(
         || " cassandra_pressure=unavailable".to_string(),
         |pressure| {
@@ -31,10 +61,15 @@ pub fn print_window(w: &MeasurementRound) {
             )
         },
     );
-    let latency = w
+    let success_latency = w
         .client
         .total
         .success_latency_p95_us
+        .map_or_else(|| "unobserved".into(), |v| format!("{v}µs"));
+    let completed_latency = w
+        .client
+        .total
+        .completed_latency_p95_us
         .map_or_else(|| "unobserved".into(), |v| format!("{v}µs"));
     let probe_detail = (!w.missing_nodes.is_empty()).then(|| {
         w.probes
@@ -52,12 +87,17 @@ pub fn print_window(w: &MeasurementRound) {
             .join(",")
     });
     println!(
-        "  [{}] offered_rps={offered:.0} admitted_rps={admitted:.0} successful_rps={goodput:.0} client_p95={latency} db_results_rps={db_results_per_sec:.0} cache_fills_rps={fills_per_sec:.0} request_errors={} shed={} in_flight={} missing_nodes={}{}{}",
+        "  [{}] offered_rps={offered:.0} admitted_rps={admitted:.0} successful_rps={goodput:.0} client_success_p95={success_latency} client_completed_p95={completed_latency} db_reads_rps={db_reads_per_sec:.0} (after_miss={db_after_miss_per_sec:.0} failover={db_after_failover_per_sec:.0}) db_errors={} backup_hits={} lease_waits={} cache_timeouts={} cache_fills_rps={fills_per_sec:.0} active_cache={active_requests} oldest_cache={oldest_request} active_db={active_db_calls} oldest_db={oldest_db_call} request_errors={} shed={} in_flight={} missing_nodes={} cassandra_sentinel={}{}{}",
         w.phase,
-        w.client.total.http_errors + w.client.total.transport_errors,
+        client.db_errors,
+        client.backup_hits,
+        client.lease_waits,
+        client.cache_timeouts,
+        client.failed(),
         w.client.total.shed,
         w.client.in_flight,
         w.missing_nodes.len(),
+        sentinel,
         probe_detail.map_or_else(String::new, |detail| format!(" probes={detail}")),
         cassandra_pressure,
     );
@@ -88,11 +128,15 @@ pub(super) fn summary_value(s: &Summary<'_>) -> serde_json::Value {
         "scenario": s.settings.scenario,
         "recovery_evaluation": "sustained_cluster_v6",
         "workload_model": "fixed_arrival_rate_v1",
+        "cache_access": "look_aside_v1",
+        "key_distribution": s.settings.key_distribution,
+        "scrambled_zipf_components": s.settings.scrambled_zipf_components,
         "baseline_validation": "complete_fixed_rate_regular_work_and_basic_service_health_v2",
         "recovery_threshold_reference": "observed_regular_work_bounds_v1",
         "run_status": "completed",
         "settings": s.settings,
-        "client_fallback_policy": "non_timeout_connection_errors_only_v1",
+        "client_fallback_policy": "l1_connection_error_then_l2_backup_then_database_v2",
+        "cache_timeout_policy": if s.settings.cache_timeout_as_miss { "timeout_is_miss_v1" } else { "timeout_is_failure_v1" },
         "node_failure_injected": s.outage_events.stop_acknowledged_ms.is_some(),
         "outage_node": (s.settings.scenario == Scenario::NodeOutage).then_some(s.settings.outage_node),
         "outage_secs": (s.settings.scenario == Scenario::NodeOutage).then_some(s.settings.outage_secs),
@@ -147,6 +191,9 @@ impl MeasurementJournal {
             "type": "run", "strategy": strategy, "settings": settings,
             "recovery_evaluation": "sustained_cluster_v6",
             "workload_model": "fixed_arrival_rate_v1",
+            "cache_access": "look_aside_v1",
+            "key_distribution": settings.key_distribution,
+            "scrambled_zipf_components": settings.scrambled_zipf_components,
         }))?;
         Ok(log)
     }
@@ -177,6 +224,9 @@ pub fn write_failed_summary(
         "strategy": strategy,
         "recovery_evaluation": "sustained_cluster_v6",
         "workload_model": "fixed_arrival_rate_v1",
+        "cache_access": "look_aside_v1",
+        "key_distribution": settings.key_distribution,
+        "scrambled_zipf_components": settings.scrambled_zipf_components,
         "run_status": "aborted",
         "outcome": "inconclusive",
         "outcome_description": format!("Experiment aborted: {error:#}"),

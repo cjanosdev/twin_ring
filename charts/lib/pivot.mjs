@@ -25,6 +25,8 @@ export function pivot(datasets) {
   const raw = new Map();
   let faultStart = null;
   let faultEnd   = null;
+  // Keep the complete journal timeline when every /stats probe times out.
+  let runEnd = 0;
 
   // Phase boundaries come from the complete measurement history when a
   // summary is available. The node-oriented CSV has no row for a polling
@@ -36,6 +38,7 @@ export function pivot(datasets) {
       ? summary.measurements
       : rows;
     for (const row of phaseRows) {
+      runEnd = Math.max(runEnd, Math.round((row.timestamp_ms - t0) / 1000));
       if (row.phase === lastPhase) continue;
       const sec = Math.round((row.timestamp_ms - t0) / 1000);
       if ((["overload", "node_outage", "stopping_node", "fault_inject"].includes(row.phase)) && faultStart === null) faultStart = sec;
@@ -73,7 +76,7 @@ export function pivot(datasets) {
 
   const strategies = [...new Set(datasets.map(d => d.strategy))];
 
-  return { bySecond, faultStart, faultEnd, strategies };
+  return { bySecond, faultStart, faultEnd, runEnd, strategies };
 }
 
 function median(arr) {

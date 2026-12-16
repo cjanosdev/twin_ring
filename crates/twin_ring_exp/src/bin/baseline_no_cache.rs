@@ -36,6 +36,10 @@ struct Args {
     /// Match the cache-node Cassandra driver deadline by default.
     #[arg(long, default_value_t = 120)]
     request_timeout_ms: u64,
+    /// Independent Cassandra driver sessions. Match the three cache nodes so
+    /// capacity calibration has the same client-session topology as a run.
+    #[arg(long, default_value_t = 3)]
+    sessions: usize,
     #[arg(long, default_value_t = 100)]
     max_p99_ms: u64,
     #[arg(long, default_value_t = 0.01)]
@@ -132,6 +136,7 @@ struct Report {
     cassandra_endpoint: String,
     key_space: u32,
     driver_timeout_ms: u64,
+    sessions: usize,
     max_p99_ms: u64,
     max_error_rate: f64,
     max_in_flight: usize,
@@ -157,7 +162,7 @@ impl ArrivalPacer {
 }
 
 async fn run_rate(
-    session: Arc<Session>,
+    sessions: Vec<Arc<Session>>,
     rate: usize,
     duration: Duration,
     max_in_flight: usize,
@@ -190,7 +195,7 @@ async fn run_rate(
             stats.admitted.fetch_add(1, Ordering::Relaxed);
             let key = format!("key{key_index}");
             key_index = (key_index + 1) % key_space;
-            let session = session.clone();
+            let session = Arc::clone(&sessions[key_index as usize % sessions.len()]);
             let stats = stats.clone();
             reads.spawn(async move {
                 let began = Instant::now();
@@ -224,8 +229,8 @@ async fn main() -> Result<()> {
         "durations must be positive"
     );
     ensure!(
-        args.key_space > 0 && args.max_in_flight > 0,
-        "key space and in-flight limit must be positive"
+        args.key_space > 0 && args.max_in_flight > 0 && args.sessions > 0,
+        "key space, in-flight limit, and sessions must be positive"
     );
     ensure!(
         args.max_error_rate.is_finite() && (0.0..=1.0).contains(&args.max_error_rate),
@@ -239,13 +244,16 @@ async fn main() -> Result<()> {
         .request_timeout(Some(Duration::from_millis(args.request_timeout_ms)))
         .build();
     println!("Connecting directly to Cassandra at {endpoint}…");
-    let session = Arc::new(
-        SessionBuilder::new()
-            .known_node(&endpoint)
-            .default_execution_profile_handle(profile.into_handle())
-            .build()
-            .await?,
-    );
+    let mut sessions = Vec::with_capacity(args.sessions);
+    for _ in 0..args.sessions {
+        sessions.push(Arc::new(
+            SessionBuilder::new()
+                .known_node(&endpoint)
+                .default_execution_profile_handle(profile.clone().into_handle())
+                .build()
+                .await?,
+        ));
+    }
 
     let csv_path = results_path("cassandra_capacity")?;
     let summary_path = csv_path.with_file_name(format!(
@@ -274,7 +282,7 @@ async fn main() -> Result<()> {
     for &rate in &args.rates {
         println!("\n{rate}/s: settling for {}s…", args.warmup_secs);
         run_rate(
-            session.clone(),
+            sessions.clone(),
             rate,
             Duration::from_secs(args.warmup_secs),
             args.max_in_flight,
@@ -283,7 +291,7 @@ async fn main() -> Result<()> {
         .await;
         println!("{rate}/s: measuring for {}s…", args.measure_secs);
         let mut step = run_rate(
-            session.clone(),
+            sessions.clone(),
             rate,
             Duration::from_secs(args.measure_secs),
             args.max_in_flight,
@@ -320,6 +328,7 @@ async fn main() -> Result<()> {
         cassandra_endpoint: endpoint,
         key_space: args.key_space,
         driver_timeout_ms: args.request_timeout_ms,
+        sessions: args.sessions,
         max_p99_ms: args.max_p99_ms,
         max_error_rate: args.max_error_rate,
         max_in_flight: args.max_in_flight,

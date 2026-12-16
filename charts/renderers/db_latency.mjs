@@ -4,9 +4,17 @@ import { extractSeries } from "../lib/pivot.mjs";
 import { STRATEGY_COLORS } from "../lib/load_csv.mjs";
 import { buildAnnotations } from "../lib/annotations.mjs";
 import { getCanvas } from "../lib/canvas.mjs";
+import { clientDbSeries } from "../lib/client_db.mjs";
 
-export async function renderDbLatency(bySecond, faultStart, faultEnd, strategies, summaries, outDir) {
-  const { datasets } = extractSeries(bySecond, strategies, "db_p50_us");
+export async function renderDbLatency(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir) {
+  // Prefer the client's database latency across all keys; fall back to the
+  // per-node CSV median for runs recorded before look-aside.
+  const csv = extractSeries(bySecond, strategies, "db_p50_us").datasets;
+  const datasets = strategies.map(strategy => ({
+    strategy,
+    data: clientDbSeries(summaries[strategy])?.p50
+      ?? csv.find(d => d.strategy === strategy)?.data ?? [],
+  }));
   const annotations = buildAnnotations(faultStart, faultEnd, summaries, "baseline_db_p50_us", "db_p50 baseline");
 
   const config = {
@@ -30,7 +38,7 @@ export async function renderDbLatency(bySecond, faultStart, faultEnd, strategies
         annotation: { annotations },
       },
       scales: {
-        x: { type: "linear", title: { display: true, text: "Elapsed seconds" } },
+        x: { type: "linear", max: runEnd, title: { display: true, text: "Elapsed seconds" } },
         y: { title: { display: true, text: "db_p50 (µs)" }, beginAtZero: true },
       },
     },

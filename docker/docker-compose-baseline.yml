@@ -1,5 +1,3 @@
-version: '3.8'
-
 # Phase 2: Experiment compose — constrained Cassandra for metastable failure.
 #
 # Requires the named volume `cassandra_data` to already exist (created by
@@ -33,9 +31,9 @@ services:
       # Low thread count: 8 threads can handle baseline miss rate (~218/sec/node)
       # but saturate under fault inject (~650/sec/node) → queue backs up →
       # cassandra_get() 300ms timeout fires → DbResult::Error → feedback loop.
-      - CASSANDRA_CONCURRENT_READS=2
-      - CASSANDRA_CONCURRENT_WRITES=2
-      - CASSANDRA_CONCURRENT_COMPACTORS=1
+      - CASSANDRA_CONCURRENT_READS=${CASSANDRA_CONCURRENT_READS:-2}
+      - CASSANDRA_CONCURRENT_WRITES=${CASSANDRA_CONCURRENT_WRITES:-2}
+      - CASSANDRA_CONCURRENT_COMPACTORS=${CASSANDRA_CONCURRENT_COMPACTORS:-1}
       - CASSANDRA_NUM_TOKENS=8
     entrypoint:
       - bash
@@ -44,9 +42,9 @@ services:
         # Set Cassandra's native read timeout to 2s (realistic production value).
         # Under overload, Cassandra fires ReadTimeoutException over the CQL wire —
         # the scylla driver returns QueryError::DbError → DbResult::Error in the node.
-        sed -i 's/^read_request_timeout:.*/read_request_timeout: 100ms/' /etc/cassandra/cassandra.yaml
-        sed -i 's/^concurrent_reads:.*/concurrent_reads: 2/' /etc/cassandra/cassandra.yaml
-        sed -i 's/^native_transport_max_threads:.*/native_transport_max_threads: 8/' /etc/cassandra/cassandra.yaml
+        sed -i "s/^read_request_timeout:.*/read_request_timeout: ${CASSANDRA_READ_TIMEOUT_MS:-100}ms/" /etc/cassandra/cassandra.yaml
+        sed -i "s/^concurrent_reads:.*/concurrent_reads: ${CASSANDRA_CONCURRENT_READS:-2}/" /etc/cassandra/cassandra.yaml
+        sed -i "s/^native_transport_max_threads:.*/native_transport_max_threads: ${CASSANDRA_NATIVE_TRANSPORT_THREADS:-8}/" /etc/cassandra/cassandra.yaml
         exec docker-entrypoint.sh cassandra -f
     healthcheck:
       # Run cqlsh directly. A login shell resets PATH and hides
@@ -55,8 +53,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
-    mem_limit: 1g
-    cpus: 1.0
+    mem_limit: ${CASSANDRA_MEMORY_LIMIT:-1g}
+    cpus: ${CASSANDRA_CPUS:-1.0}
 
   control:
     build:
@@ -75,9 +73,10 @@ services:
     build:
       context: ..
       dockerfile: ./docker/Dockerfile.twin_ring
-    command: ["/app/twin_ring_node", "--port", "8001", "--ttl", "10", "--max-entries", "25000"]
+    command: ["/app/twin_ring_node", "--port", "8001", "--metrics-port", "9001", "--ttl", "10", "--max-entries", "25000"]
     ports:
       - "8001:8001"
+      - "9001:9001"
     environment:
       GROUP_NAME: "kv"
       CASSANDRA_HOST: "cassandra"
@@ -101,9 +100,10 @@ services:
     build:
       context: ..
       dockerfile: ./docker/Dockerfile.twin_ring
-    command: ["/app/twin_ring_node", "--port", "8002", "--ttl", "10", "--max-entries", "25000"]
+    command: ["/app/twin_ring_node", "--port", "8002", "--metrics-port", "9002", "--ttl", "10", "--max-entries", "25000"]
     ports:
       - "8002:8002"
+      - "9002:9002"
     environment:
       GROUP_NAME: "kv"
       CASSANDRA_HOST: "cassandra"
@@ -125,9 +125,10 @@ services:
     build:
       context: ..
       dockerfile: ./docker/Dockerfile.twin_ring
-    command: ["/app/twin_ring_node", "--port", "8003", "--ttl", "10", "--max-entries", "25000"]
+    command: ["/app/twin_ring_node", "--port", "8003", "--metrics-port", "9003", "--ttl", "10", "--max-entries", "25000"]
     ports:
       - "8003:8003"
+      - "9003:9003"
     environment:
       GROUP_NAME: "kv"
       CASSANDRA_HOST: "cassandra"
@@ -140,6 +141,37 @@ services:
       PEER_URLS: "http://cache_node_1:8001,http://cache_node_2:8002"
     mem_limit: ${CACHE_NODE_MEMORY_LIMIT:-512m}
     cpus: 1.0
+    depends_on:
+      cassandra:
+        condition: service_healthy
+
+  # The experiment runner, inside the Docker network. Started only on demand:
+  #   docker compose -f docker/docker-compose-baseline.yml --profile runner \
+  #     run --rm runner --strategy lru
+  # run_experiments.sh does this by default (TR_RUNNER=docker). Running the
+  # client here avoids Docker Desktop's host port forwarding and the Mac's
+  # ~16k ephemeral ports, which collapsed host-run experiments under overload.
+  runner:
+    profiles: ["runner"]
+    build:
+      context: ..
+      dockerfile: ./docker/Dockerfile.twin_ring
+    entrypoint: ["/app/exp"]
+    environment:
+      TR_NODES: "http://cache_node_1:8001,http://cache_node_2:8002,http://cache_node_3:8003"
+      TR_METRICS_NODES: "http://cache_node_1:9001,http://cache_node_2:9002,http://cache_node_3:9003"
+      TR_CONTROL_API: "http://control:9000"
+      TR_CASSANDRA_ENDPOINT: "cassandra:9042"
+      TZ: ${TZ:-UTC}
+    volumes:
+      # Results land in the repository's experiment_results/, as on the host.
+      - ../experiment_results:/app/experiment_results
+    sysctls:
+      # More local ports and reuse of closed connections' ports, so timed-out
+      # requests under overload cannot exhaust the runner's ports.
+      net.ipv4.ip_local_port_range: "1024 65535"
+      net.ipv4.tcp_tw_reuse: "1"
+    cpus: ${RUNNER_CPUS:-4}
     depends_on:
       cassandra:
         condition: service_healthy

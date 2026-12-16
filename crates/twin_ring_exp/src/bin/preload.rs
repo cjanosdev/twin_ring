@@ -23,9 +23,17 @@ async fn main() -> Result<()> {
         "PRELOAD_CONCURRENCY must be a positive whole number"
     );
 
+    // Same lookup as the cache node: Docker sets CASSANDRA_HOST=cassandra,
+    // and running from the host falls back to the published localhost port.
+    let cassandra_host =
+        std::env::var("CASSANDRA_HOST").unwrap_or_else(|_| "localhost".to_string());
+    let cassandra_port = std::env::var("CASSANDRA_PORT").unwrap_or_else(|_| "9042".to_string());
+    let known_node = format!("{cassandra_host}:{cassandra_port}");
+    println!("Connecting to Cassandra at {known_node}…");
+
     let session: Arc<Session> = Arc::new(
         SessionBuilder::new()
-            .known_node("cassandra:9042")
+            .known_node(&known_node)
             .build()
             .await?,
     );

@@ -110,9 +110,11 @@ fn the_eighth_hit_promotes_warm_to_hot_but_continuous_reads_cannot_extend_past_f
         start + Duration::from_secs(40)
     );
     for second in 20..40 {
-        assert!(cache
-            .get("a", start + Duration::from_secs(second))
-            .is_some());
+        assert!(
+            cache
+                .get("a", start + Duration::from_secs(second))
+                .is_some()
+        );
     }
     assert_eq!(cache.get("a", start + Duration::from_secs(40)), None);
     assert_consistent(&cache);

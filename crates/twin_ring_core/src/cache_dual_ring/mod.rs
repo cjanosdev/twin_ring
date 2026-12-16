@@ -3,9 +3,9 @@
 /// Architecture:
 /// - **L1 ring (main cache)**: LRU+TTL store for keys this node owns.
 ///   Access counts are tracked per entry for hot-key identification.
-/// - **L2 ring (hot store)**: A separate in-RAM store of replicated hot keys
-///   received from peer nodes. Not subject to TTL or LRU — replaced wholesale
-///   on each replication interval by the owning node.
+/// - **L2 ring (hot store)**: replicated hot keys received from peer nodes,
+///   kept on disk (SSD) so they use no L1 RAM; see `disk_store.rs`. Not
+///   subject to TTL or LRU — replaced wholesale on each replication interval.
 ///
 /// On node failure:
 ///   Client gets a connection error from the L1 node, calculates the L2 backup
@@ -14,7 +14,7 @@
 ///   sending a Cassandra query.
 ///
 /// Replication (background task, configurable interval):
-///   1. Scan main cache, pick top-K entries by access_count.
+///   1. Scan main cache, pick its own hottest keys by access_count (top `hot_fraction`, default 5%).
 ///   2. For each hot key, compute its L2 backup node (second hash).
 ///   3. POST the key+value list to each backup node's /replicate endpoint.
 ///   4. Backup node replaces its hot store for the sending node atomically.
@@ -29,7 +29,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod disk_store;
 mod placement;
+pub(crate) use disk_store::DiskHotStore;
 pub use placement::{DualRing, KeyPlacement, ServerIndex};
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -44,55 +46,6 @@ struct MainEntry {
     access_count: u64,
 }
 
-/// The per-node hot store: keyed by source NodeId → their replicated hot items.
-/// Replaced wholesale on each replication update — no TTL, no LRU.
-#[derive(Default)]
-struct HotStore {
-    by_node: HashMap<NodeId, ReplicaSnapshot>,
-}
-
-struct ReplicaSnapshot {
-    version: SnapshotVersion,
-    entries: HashMap<String, String>,
-}
-
-impl HotStore {
-    /// Replace the complete replica snapshot received from one L1 primary.
-    ///
-    /// Replication is a snapshot rather than a merge: keys that have fallen out
-    /// of a primary's top-K list must also disappear from this backup store.
-    fn replace_from(
-        &mut self,
-        primary: NodeId,
-        version: SnapshotVersion,
-        entries: Vec<ReplicateEntry>,
-    ) -> bool {
-        if self
-            .by_node
-            .get(&primary)
-            .is_some_and(|current| version <= current.version)
-        {
-            return false;
-        }
-
-        let entries = entries
-            .into_iter()
-            .map(|entry| (entry.key, entry.value))
-            .collect();
-        self.by_node
-            .insert(primary, ReplicaSnapshot { version, entries });
-        true
-    }
-
-    /// Return one replica owned by `primary`.
-    ///
-    /// The clone gives the caller an owned value, so it can promote that value
-    /// into L1 after this immutable borrow of the replica store has ended.
-    fn get_from(&self, primary: NodeId, key: &str) -> Option<String> {
-        self.by_node.get(&primary)?.entries.get(key).cloned()
-    }
-}
-
 struct DualRingInner {
     // L1: main LRU+TTL cache
     main_map: HashMap<String, MainEntry>,
@@ -100,13 +53,20 @@ struct DualRingInner {
     max_entries: usize,
     default_ttl: Duration,
 
-    // L2: hot store (replication targets from peer nodes)
-    hot_store: HotStore,
+    // L2: replicas received from peer nodes, kept on disk (see disk_store.rs)
+    hot_store: DiskHotStore,
+}
+
+/// How many of a server's own live keys to copy to their backups: the given
+/// fraction (e.g. 0.05 = the top 5%), rounded up so a non-empty cache always
+/// copies at least one key. Shared by dual-ring and combined.
+pub fn hot_key_count(hot_fraction: f64, owned_live_keys: usize) -> usize {
+    ((owned_live_keys as f64) * hot_fraction).ceil() as usize
 }
 
 pub struct DualRingCache {
     inner: Arc<Mutex<DualRingInner>>,
-    top_k: usize,
+    hot_fraction: f64,
     server_index: ServerIndex,
     ring: Arc<RwLock<Arc<DualRing>>>,
 }
@@ -156,13 +116,19 @@ pub struct ReplicateStats {
 // ── DualRingInner methods ──────────────────────────────────────────────────────
 
 impl DualRingInner {
+    /// Test constructor: replicas go to a temporary folder deleted on drop.
+    #[cfg(test)]
     fn new(max_entries: usize, default_ttl: Duration) -> Self {
+        Self::with_hot_store(max_entries, default_ttl, DiskHotStore::temporary())
+    }
+
+    fn with_hot_store(max_entries: usize, default_ttl: Duration, hot_store: DiskHotStore) -> Self {
         DualRingInner {
             main_map: HashMap::with_capacity(max_entries + 1),
             main_order: VecDeque::with_capacity(max_entries + 1),
             max_entries,
             default_ttl,
-            hot_store: HotStore::default(),
+            hot_store,
         }
     }
 
@@ -291,10 +257,10 @@ impl DualRingInner {
     /// Foreign keys can exist in L1 after an L2 promotion. They are useful local
     /// cache entries, but this server is not their primary and must not replicate
     /// them onward as though it owned them. Ownership is filtered before taking
-    /// the top-K entries so foreign promotions cannot crowd out owned keys.
+    /// the hottest entries so foreign promotions cannot crowd out owned keys.
     fn replication_batches_at(
         &self,
-        top_k: usize,
+        hot_fraction: f64,
         sender: ServerIndex,
         ring: &DualRing,
         now: Instant,
@@ -310,7 +276,8 @@ impl DualRingInner {
                 .cmp(&a.1.access_count)
                 .then_with(|| a.0.cmp(b.0))
         });
-        owned.truncate(top_k);
+        let hot_count = hot_key_count(hot_fraction, owned.len());
+        owned.truncate(hot_count);
 
         // Every peer receives a complete replacement snapshot from this primary.
         // An empty batch is meaningful: it clears replicas that were hot in an
@@ -343,18 +310,8 @@ impl DualRingInner {
     /// Diagnostic snapshot: hot store counts, top-5 hot keys, and live cache size.
     fn replicate_stats(&self) -> ReplicateStats {
         let now = Instant::now();
-        let hot_store_total: usize = self
-            .hot_store
-            .by_node
-            .values()
-            .map(|snapshot| snapshot.entries.len())
-            .sum();
-        let hot_store_by_node: HashMap<NodeId, usize> = self
-            .hot_store
-            .by_node
-            .iter()
-            .map(|(id, snapshot)| (*id, snapshot.entries.len()))
-            .collect();
+        let hot_store_by_node: HashMap<NodeId, usize> = self.hot_store.count_by_node();
+        let hot_store_total: usize = hot_store_by_node.values().sum();
 
         let mut entries: Vec<(&String, u64)> = self
             .main_map
@@ -436,9 +393,11 @@ impl DualRingInner {
 impl DualRingCache {
     /// Create a new DualRingCache.
     ///
-    /// `top_k`: how many hot keys to replicate per interval.
+    /// `hot_fraction`: share of this node's own live keys, hottest first, to
+    /// replicate each interval (0 < fraction <= 1; 0.05 = top 5%).
     /// `server_index`: this node's zero-based position in the cluster list.
     /// `ring`: shared level-1 and level-2 member placement.
+    /// `hot_store_dir`: folder (ideally on SSD) for replicas from other nodes.
     ///
     /// Peer URLs are read from env vars at replication time:
     ///   PEER_URLS — comma-separated list of peer base URLs, e.g.
@@ -446,27 +405,37 @@ impl DualRingCache {
     pub fn new(
         default_ttl: Duration,
         max_entries: usize,
-        top_k: usize,
+        hot_fraction: f64,
         server_index: ServerIndex,
         ring: DualRing,
-    ) -> Self {
+        hot_store_dir: &std::path::Path,
+    ) -> std::io::Result<Self> {
         assert!(
             ring.members().contains(&server_index),
             "server index is not in the dual-ring membership"
         );
-        DualRingCache {
-            inner: Arc::new(Mutex::new(DualRingInner::new(max_entries, default_ttl))),
-            top_k,
+        assert!(
+            hot_fraction > 0.0 && hot_fraction <= 1.0,
+            "hot fraction must be greater than 0 and at most 1"
+        );
+        let hot_store = DiskHotStore::open(hot_store_dir)?;
+        Ok(DualRingCache {
+            inner: Arc::new(Mutex::new(DualRingInner::with_hot_store(
+                max_entries,
+                default_ttl,
+                hot_store,
+            ))),
+            hot_fraction,
             server_index,
             ring: Arc::new(RwLock::new(Arc::new(ring))),
-        }
+        })
     }
 
     /// Spawn the background replication loop.
     /// Must be called from an async context (tokio runtime must be running).
     pub fn spawn_replication_task(self: &Arc<Self>, interval: Duration) {
         let inner = Arc::clone(&self.inner);
-        let top_k = self.top_k;
+        let hot_fraction = self.hot_fraction;
         let server_index = self.server_index;
         let ring = Arc::clone(&self.ring);
         tokio::spawn(async move {
@@ -486,7 +455,7 @@ impl DualRingCache {
                 let batches = {
                     let g = inner.lock().unwrap();
                     let ring = ring.read().unwrap();
-                    g.replication_batches_at(top_k, server_index, &ring, Instant::now())
+                    g.replication_batches_at(hot_fraction, server_index, &ring, Instant::now())
                 };
                 if batches.is_empty() {
                     continue;
@@ -547,24 +516,7 @@ impl DualRingCache {
     /// Return replicas received from one primary, ordered by key for a
     /// deterministic controller-driven reconfiguration handoff.
     pub fn replicas_from(&self, primary: ServerIndex) -> Vec<ReplicateEntry> {
-        let mut entries: Vec<_> = self
-            .inner
-            .lock()
-            .unwrap()
-            .hot_store
-            .by_node
-            .get(&primary)
-            .map(|snapshot| {
-                snapshot
-                    .entries
-                    .iter()
-                    .map(|(key, value)| ReplicateEntry {
-                        key: key.clone(),
-                        value: value.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut entries = self.inner.lock().unwrap().hot_store.entries_from(primary);
         entries.sort_unstable_by(|left, right| left.key.cmp(&right.key));
         entries
     }
@@ -601,7 +553,7 @@ impl Clone for DualRingCache {
     fn clone(&self) -> Self {
         DualRingCache {
             inner: Arc::clone(&self.inner),
-            top_k: self.top_k,
+            hot_fraction: self.hot_fraction,
             server_index: self.server_index,
             ring: Arc::clone(&self.ring),
         }
@@ -634,7 +586,7 @@ impl CacheBackend for DualRingCache {
         let count = inner.main_map.len();
         inner.main_map.clear();
         inner.main_order.clear();
-        inner.hot_store = HotStore::default();
+        inner.hot_store.clear();
         count
     }
 }

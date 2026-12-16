@@ -6,8 +6,10 @@
 ///
 /// **Mechanism:**
 /// A cache lookup atomically returns a hit, a lease for this request to fill, or
-/// `LeaseHeld` when another request owns that key's fill. Waiters never block or
-/// query Cassandra. Leases expire so a failed filler cannot hold a key forever.
+/// `LeaseHeld` when another request owns that key's fill. The cache itself never
+/// blocks: the client holding the lease reads the database and fills the cache,
+/// while other clients wait briefly and ask again instead of querying the
+/// database. Leases expire so a failed filler cannot hold a key forever.
 use crate::cache_backend::CacheBackend;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -33,6 +35,23 @@ pub enum LeaseLookup {
 pub struct Lease {
     key: String,
     id: u64,
+}
+
+impl Lease {
+    /// The lease number handed to the client, which reads the database and
+    /// sends it back with the fill (look-aside).
+    pub fn token(&self) -> u64 {
+        self.id
+    }
+
+    /// Rebuild the lease a client sent back. This grants nothing by itself:
+    /// a fill or release only succeeds if the token still owns the key.
+    pub fn from_token(key: impl Into<String>, token: u64) -> Self {
+        Lease {
+            key: key.into(),
+            id: token,
+        }
+    }
 }
 
 /// The outcome of asking the registry for a lease.

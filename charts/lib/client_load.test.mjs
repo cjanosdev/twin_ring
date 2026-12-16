@@ -13,7 +13,7 @@ test("client load keeps offered, admitted, successful, and shed rates distinct",
   ] });
   assert.deepEqual(series.offered, [{ x: 0, y: 20 }, { x: 5, y: 40 }]);
   assert.deepEqual(series.admitted, [{ x: 0, y: 16 }, { x: 5, y: 40 }]);
-  assert.deepEqual(series.successful, [{ x: 0, y: 14 }, { x: 5, y: 38 }]);
+  assert.deepEqual(series.goodput, [{ x: 0, y: 14 }, { x: 5, y: 38 }]);
   assert.deepEqual(series.shed, [{ x: 0, y: 4 }, { x: 5, y: 0 }]);
 });
 

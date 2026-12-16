@@ -3,7 +3,9 @@
 //! These tests cover only deterministic key placement. They do not need
 //! Cassandra, HTTP, Docker, or a Tokio runtime.
 
-use super::{DualRing, DualRingInner, KeyPlacement, ReplicateEntry, SnapshotVersion};
+use super::{
+    DualRing, DualRingInner, KeyPlacement, ReplicateEntry, SnapshotVersion, hot_key_count,
+};
 use std::time::{Duration, Instant};
 
 /// Test convenience only. Production code constructs one `DualRing` when the
@@ -157,9 +159,11 @@ fn hot_key_selection_uses_live_entries_and_a_deterministic_tie_breaker() {
             ("c".to_string(), "value-c".to_string()),
         ]
     );
-    assert!(cache
-        .top_k_hot_at(3, start + Duration::from_secs(10))
-        .is_empty());
+    assert!(
+        cache
+            .top_k_hot_at(3, start + Duration::from_secs(10))
+            .is_empty()
+    );
 }
 
 #[test]
@@ -328,7 +332,7 @@ fn replication_sends_only_owned_hot_keys_to_their_designated_backups() {
     }
     cache.main_cache_get_at(&owned_keys[0], start + Duration::from_millis(3));
 
-    let batches = cache.replication_batches_at(2, 0, &ring, start + Duration::from_secs(1));
+    let batches = cache.replication_batches_at(1.0, 0, &ring, start + Duration::from_secs(1));
     let replicated: Vec<&ReplicateEntry> = batches
         .iter()
         .flat_map(|batch| batch.entries.iter())
@@ -360,7 +364,7 @@ fn an_empty_snapshot_clears_replicas_that_are_no_longer_hot() {
 
     let primary = DualRingInner::new(3, Duration::from_secs(10));
     // No owned L1 values are selected, so every peer receives an empty snapshot.
-    let batches = primary.replication_batches_at(10, 0, &ring, start);
+    let batches = primary.replication_batches_at(0.05, 0, &ring, start);
     let empty_batch = batches
         .iter()
         .find(|batch| batch.target == placement.backup)
@@ -449,4 +453,44 @@ fn a_newer_process_epoch_can_replace_a_pre_restart_snapshot() {
         backup.hot_store.get_from(primary, "new-hot"),
         Some("new-value".to_string())
     );
+}
+
+#[test]
+fn the_hot_fraction_rounds_up_so_a_non_empty_cache_copies_at_least_one_key() {
+    assert_eq!(hot_key_count(0.05, 25_000), 1_250);
+    assert_eq!(hot_key_count(0.05, 40), 2);
+    assert_eq!(hot_key_count(0.05, 1), 1);
+    assert_eq!(hot_key_count(0.05, 0), 0);
+    assert_eq!(hot_key_count(1.0, 7), 7);
+}
+
+#[test]
+fn replication_copies_the_hottest_five_percent_of_owned_keys() {
+    let start = Instant::now();
+    let ring = three_node_ring();
+    let owned: Vec<String> = (0..10_000)
+        .map(|n| format!("key{n}"))
+        .filter(|key| ring.placement_for(key).primary == 0)
+        .take(40)
+        .collect();
+    let mut cache = DualRingInner::new(100, Duration::from_secs(10));
+    for key in &owned {
+        cache.put_at(key.clone(), format!("value-{key}"), start);
+    }
+    // Make owned[7] and owned[23] the two hottest keys.
+    for _ in 0..5 {
+        cache.main_cache_get_at(&owned[7], start + Duration::from_millis(1));
+        cache.main_cache_get_at(&owned[23], start + Duration::from_millis(1));
+    }
+
+    // 5% of 40 owned live keys is 2.
+    let batches = cache.replication_batches_at(0.05, 0, &ring, start + Duration::from_secs(1));
+    let mut replicated: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| batch.entries.iter().map(|entry| entry.key.clone()))
+        .collect();
+    replicated.sort();
+    let mut hottest = vec![owned[7].clone(), owned[23].clone()];
+    hottest.sort();
+    assert_eq!(replicated, hottest);
 }

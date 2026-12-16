@@ -1,12 +1,15 @@
-FROM rustlang/rust:nightly AS builder
+# Build on the same Debian release as the runtime image below, so binaries
+# never need a newer glibc than the runtime has (exp failed with GLIBC_2.39
+# when built on rustlang/rust:nightly, which tracks a newer Debian).
+FROM rust:1-bookworm AS builder
 WORKDIR /app
 
 # Copy source and build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-# Build both binaries
-RUN cargo build -p twin_ring_exp --bin preload --release && \
+# Build the binaries: preload, the experiment runner, and the cache node
+RUN cargo build -p twin_ring_exp --bin preload --bin exp --bin baseline_no_cache --release && \
     cargo build -p twin_ring_node --release
 
 # ---- Runtime stage ----
@@ -14,11 +17,14 @@ FROM debian:bookworm-slim
 WORKDIR /app
 
 # Install runtime dependencies
-RUN apt-get update && apt-get install -y libssl3 libuv1 ca-certificates && \
+# tzdata lets the runner name result files in the host's time zone (TZ).
+RUN apt-get update && apt-get install -y libssl3 libuv1 ca-certificates tzdata && \
     rm -rf /var/lib/apt/lists/*
 
-# Copy both built binaries
+# Copy the built binaries
 COPY --from=builder /app/target/release/preload /app/preload
+COPY --from=builder /app/target/release/exp /app/exp
+COPY --from=builder /app/target/release/baseline_no_cache /app/baseline_no_cache
 COPY --from=builder /app/target/release/twin_ring_node /app/twin_ring_node
 
 

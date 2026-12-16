@@ -48,7 +48,7 @@ pub async fn flush_caches(nodes: &[String], client: &Client) -> Result<Vec<Cache
 
 /// Stop a node's container. Used to inject the fault.
 pub async fn node_kill(node_id: &str, client: &Client) -> Result<()> {
-    let url = format!("{CONTROL_API}/kill/{node_id}");
+    let url = format!("{}/kill/{node_id}", *CONTROL_API);
     match client.post(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
             println!("  ✓ Killed node {node_id}");
@@ -68,7 +68,7 @@ pub async fn node_kill(node_id: &str, client: &Client) -> Result<()> {
 /// The node comes back with an empty cache, which is the point: a cold node
 /// rejoining a saturated cluster is what sustains the metastable loop.
 pub async fn node_start(node_id: &str, client: &Client) -> Result<()> {
-    let url = format!("{CONTROL_API}/start/{node_id}");
+    let url = format!("{}/start/{node_id}", *CONTROL_API);
     let mut last_error = None;
     for attempt in 1..=3 {
         match client.post(&url).send().await {
@@ -242,7 +242,7 @@ pub async fn verify_node_strategies(
 /// The fault phase ends early once this crosses the configured threshold.
 pub async fn get_cassandra_mem_pct(client: &Client) -> Result<f64> {
     let resp = client
-        .get(format!("{CONTROL_API}/cassandra-mem"))
+        .get(format!("{}/cassandra-mem", *CONTROL_API))
         .send()
         .await?
         .json::<serde_json::Value>()

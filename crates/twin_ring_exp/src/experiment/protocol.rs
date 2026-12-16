@@ -1,7 +1,7 @@
 //! Warmup -> regular baseline -> selected disruption -> recovery at regular load.
 //! Each strategy runs separately. Routing membership stays fixed in all scenarios.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,8 +18,8 @@ use super::output::{
 use super::recovery::{Baseline, RecoveryTracker};
 use super::scenario::Scenario;
 use super::settings::ExperimentSettings;
-use super::topology::NODES;
-use super::workload::{WorkloadStats, shared_ring, spawn_scheduler};
+use super::topology::{METRICS_NODES, NODES};
+use super::workload::{DbReader, ReadAccess, WorkloadStats, shared_ring, spawn_scheduler};
 use crate::measurements::{MeasurementRound, MetricsWriter, StatsPoller};
 use twin_ring_core::experiment_path::results_path_prefix;
 
@@ -224,13 +224,30 @@ async fn run_protocol(
     let [warmup, regular, overload, observe] = phase_plans(&cfg);
     let nodes: Vec<String> = NODES.iter().map(|s| s.to_string()).collect();
     let client = Arc::new(
+        // No idle-connection cap: a cap closes every connection above it after
+        // a burst, and each closed connection holds a local port for 30s on
+        // macOS. Under overload that exhausted the host's ~16k ports and cut
+        // the runner off from every node, the control API and Cassandra.
         Client::builder()
-            .pool_max_idle_per_host(200)
             .timeout(Duration::from_millis(cfg.request_timeout_ms))
             .build()?,
     );
     let preflight_client = Client::builder().timeout(Duration::from_secs(10)).build()?;
     cluster::verify_node_strategies(&nodes, strategy, &preflight_client).await?;
+    // Look-aside: the client, not the cache nodes, reads Cassandra on a miss.
+    println!(
+        "🔌 [{strategy}] Client database → {} ({} sessions, {}ms timeout)",
+        cfg.cassandra_endpoint, cfg.db_sessions, cfg.db_timeout_ms
+    );
+    let db = Arc::new(
+        DbReader::connect(
+            &cfg.cassandra_endpoint,
+            cfg.db_sessions,
+            Duration::from_millis(cfg.db_timeout_ms),
+        )
+        .await
+        .with_context(|| format!("cannot connect to Cassandra at {}", cfg.cassandra_endpoint))?,
+    );
 
     let csv_path = results_path_prefix(strategy, cfg.scenario.as_str())?;
     let mut sidecar_path = csv_path.clone();
@@ -238,6 +255,19 @@ async fn run_protocol(
     sidecar_path.set_file_name(format!("{stem}_summary.json"));
     println!("📊 [{strategy}] Metrics → {}", csv_path.display());
     println!("📋 [{strategy}] Summary → {}", sidecar_path.display());
+    let component_note = (cfg.key_distribution == super::settings::KeyDistribution::ScrambledZipf)
+        .then(|| {
+            format!(
+                "; {} scrambled distributions",
+                cfg.scrambled_zipf_components
+            )
+        })
+        .unwrap_or_default();
+    println!(
+        "🎲 [{strategy}] Key distribution → {}{}",
+        cfg.key_distribution.as_str(),
+        component_note
+    );
     let journal_path = csv_path.with_file_name(format!("{stem}_measurements.jsonl"));
     println!(
         "📒 [{strategy}] Full measurements → {}",
@@ -260,7 +290,13 @@ async fn run_protocol(
     let (phase_tx, phase_rx) = watch::channel(Phase::Warmup.as_label().to_string());
     let scheduler_phase_rx = phase_rx.clone();
     let (window_tx, mut window_rx) = mpsc::channel(256);
-    let poller = StatsPoller::new(nodes.clone(), cfg.poll_interval_secs, workload.clone())?;
+    let poller = StatsPoller::new(
+        nodes.clone(),
+        METRICS_NODES.iter().map(|node| node.to_string()).collect(),
+        cfg.poll_interval_secs,
+        workload.clone(),
+        cfg.cassandra_endpoint.clone(),
+    )?;
     tasks
         .handles
         .push(tokio::spawn(poller.run(phase_rx, window_tx)));
@@ -272,9 +308,23 @@ async fn run_protocol(
         cfg.max_in_flight,
         cfg.key_space,
         cfg.zipf_exponent,
+        cfg.fault_zipf_exponent,
+        cfg.key_distribution,
+        cfg.scrambled_zipf_components,
         cfg.fault_key_offset,
+        (cfg.scenario == Scenario::NodeOutage)
+            .then_some((cfg.outage_node - 1, cfg.outage_primary_fraction)),
         scheduler_phase_rx,
         workload.clone(),
+        ReadAccess {
+            db,
+            has_backup: matches!(strategy, "dual-ring" | "combined"),
+            uses_leases: matches!(strategy, "leased" | "combined"),
+            cache_timeout_as_miss: cfg.cache_timeout_as_miss,
+            cache_timeout: Duration::from_millis(cfg.cache_timeout_ms),
+            lease_wait: Duration::from_millis(cfg.lease_wait_ms),
+            request_deadline: Duration::from_millis(cfg.request_timeout_ms),
+        },
     ));
 
     let result: Result<()> = async {
@@ -354,8 +404,15 @@ async fn run_protocol(
             cache_flush_nodes = Some(acknowledgements);
         }
 
-        let fault_working_set = (cfg.fault_key_offset != 0)
-            .then(|| format!("; hot-key offset {}", cfg.fault_key_offset));
+        let mut fault_working_set = Vec::new();
+        if cfg.fault_key_offset != 0 {
+            fault_working_set.push(format!("hot-key offset {}", cfg.fault_key_offset));
+        }
+        if (cfg.fault_zipf_exponent - cfg.zipf_exponent).abs() > f64::EPSILON {
+            fault_working_set.push(format!("fault Zipf s={:.3}", cfg.fault_zipf_exponent));
+        }
+        let fault_working_set = (!fault_working_set.is_empty())
+            .then(|| format!("; {}", fault_working_set.join(", ")));
         println!(
             "\n[{strategy}] OVERLOAD {}s — {}→{} offered requests/s; all nodes stay running{}",
             cfg.overload_secs,
@@ -389,8 +446,11 @@ async fn run_protocol(
             );
             outage.stop().await?;
             println!(
-                "\n[{strategy}] NODE OUTAGE {}s — node {} stopped; {} offered requests/s",
-                cfg.outage_secs, cfg.outage_node, cfg.overload_rps
+                "\n[{strategy}] NODE OUTAGE {}s — node {} stopped; {:.0}% of {} offered requests/s target its primary keys",
+                cfg.outage_secs,
+                cfg.outage_node,
+                cfg.outage_primary_fraction * 100.0,
+                cfg.overload_rps
             );
             PhaseRun::begin(
                 PhasePlan {

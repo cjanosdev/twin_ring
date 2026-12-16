@@ -1,17 +1,17 @@
-use actix_web::{App, HttpResponse, HttpServer, Responder, web};
+use actix_web::{App, HttpRequest, HttpResponse, HttpServer, Responder, web};
 use anyhow::Result;
 use clap::Parser;
-use scylla::execution_profile::ExecutionProfile;
-use scylla::{Session, SessionBuilder};
+use hdrhistogram::Histogram;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::env;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use twin_ring_core::{
-    CacheBackend, CombinedCache, CombinedLookup, CsvLogger, DualRing, DualRingCache, LeaseLookup,
-    LeasedCache, LruCache, ReplicatePayload, ReplicateStats, TtlTieredCache,
+    CacheBackend, CombinedCache, CombinedLease, CombinedLookup, CsvLogger, DualRing, DualRingCache,
+    Lease, LeaseLookup, LeasedCache, LruCache, ReplicatePayload, ReplicateStats, TtlTieredCache,
 };
 
 // ============================================================
@@ -22,6 +22,11 @@ use twin_ring_core::{
 struct Args {
     #[arg(long, default_value_t = 8080)]
     port: u16,
+
+    /// Dedicated listener for metrics. It has its own HTTP worker so metrics
+    /// remain observable when the request-serving listener is saturated.
+    #[arg(long, default_value_t = 9080)]
+    metrics_port: u16,
 
     /// How long (in seconds) a cached value stays valid before expiring
     #[arg(long, default_value_t = 10)]
@@ -46,9 +51,23 @@ struct Args {
     #[arg(long, default_value_t = 5)]
     replicate_interval: u64,
 
-    /// (dual-ring only) How many top hot keys to replicate per interval
-    #[arg(long, default_value_t = 500)]
-    hot_top_k: usize,
+    /// (dual-ring and combined) Share of this node's own live keys, hottest
+    /// first, copied to their backups each interval. 0.05 = the top 5%.
+    #[arg(long, default_value_t = 0.05)]
+    hot_fraction: f64,
+
+    /// (dual-ring and combined) Folder for replicas received from other nodes.
+    /// Point this at an SSD on a VM. Defaults to `<temp dir>/twinring-hot-store-<port>`.
+    #[arg(long)]
+    hot_store_dir: Option<std::path::PathBuf>,
+}
+
+impl Args {
+    fn hot_store_dir(&self) -> std::path::PathBuf {
+        self.hot_store_dir
+            .clone()
+            .unwrap_or_else(|| env::temp_dir().join(format!("twinring-hot-store-{}", self.port)))
+    }
 }
 
 // ============================================================
@@ -61,48 +80,81 @@ struct Args {
 //   to other memory operations — I just need the count to be correct
 //   eventually." This is the right choice for simple event counters.
 //
-// Rust concept: Mutex<Vec<u128>>
-//   When you need to store multiple values (a growing list of latencies),
-//   you need a Mutex to protect access. One thread locks it, pushes a
-//   value, then unlocks — other threads wait their turn.
+// HDR histograms retain precise percentile information in bounded memory.
 // ============================================================
+
+struct ActiveOperations {
+    next_id: AtomicU64,
+    started: Mutex<BTreeMap<u64, Instant>>,
+}
+
+impl ActiveOperations {
+    fn begin(&self) -> ActiveOperation<'_> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.started.lock().unwrap().insert(id, Instant::now());
+        ActiveOperation {
+            operations: self,
+            id,
+        }
+    }
+
+    fn snapshot(&self) -> (usize, Option<u64>) {
+        let started = self.started.lock().unwrap();
+        let oldest = started
+            .values()
+            .map(|at| at.elapsed().as_micros() as u64)
+            .max();
+        (started.len(), oldest)
+    }
+}
+
+impl Default for ActiveOperations {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            started: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+struct ActiveOperation<'a> {
+    operations: &'a ActiveOperations,
+    id: u64,
+}
+
+impl Drop for ActiveOperation<'_> {
+    fn drop(&mut self) {
+        self.operations.started.lock().unwrap().remove(&self.id);
+    }
+}
 
 pub struct NodeStats {
     // ---- Cache-level results ----
-    /// Requests served entirely from in-memory cache (fast path)
+    /// Requests answered from the cache (L1 or a level-2 replica).
     hits: AtomicU64,
     /// Hits served by the normal level-1 cache path.
     l1_hits: AtomicU64,
     /// Hits served from a level-2 replica through `/backup`.
     l2_hits: AtomicU64,
-    /// Requests that missed the cache (key expired or not present)
+    /// `/get` lookups that missed L1; the client then reads the database.
     misses: AtomicU64,
     /// `/backup` requests whose level-2 replica was absent.
     backup_misses: AtomicU64,
-    /// Cassandra calls caused by those backup misses.
-    backup_db_calls: AtomicU64,
-
-    // ---- DB-level sub-results (only recorded on a cache miss) ----
-    /// Cassandra found the key and returned it
-    db_hits: AtomicU64,
-    /// Cassandra responded but the key genuinely wasn't there
-    db_not_found: AtomicU64,
-    /// Cassandra failed: timeout, connection refused, or overloaded.
-    /// When this number spikes it means Cassandra is the bottleneck —
-    /// this is the key signal for the metastable feedback loop.
-    db_errors: AtomicU64,
-    /// Values successfully installed in the cache after a Cassandra read.
-    /// This is intentionally distinct from `db_hits`: a leased fill may lose
-    /// its lease before it can populate the cache.
+    /// Leased/combined `/get` lookups told to wait because another client
+    /// holds the fill lease for that key. Not counted in `misses`: a waiting
+    /// client is re-checking, not causing another database read.
+    lease_held: AtomicU64,
+    /// Values the client installed with `/fill` after its database read.
     cache_fills: AtomicU64,
+    /// Fills refused because the client's lease had expired or been replaced.
+    fills_rejected: AtomicU64,
 
     // ---- Latency samples ----
-    /// Full request latency for every GET (µs). For hits this is ~sub-ms.
-    /// For misses it includes the Cassandra round-trip.
-    cache_latencies_us: Mutex<Vec<u128>>,
-    /// How long the Cassandra call itself took (µs). Only recorded
-    /// when we actually called the DB (i.e. on a cache miss).
-    db_latencies_us: Mutex<Vec<u128>>,
+    /// Handler latency for every `/get` and `/backup` (µs). The node never
+    /// waits on the database, so this is pure cache work.
+    cache_latencies_us: Mutex<Histogram<u64>>,
+    /// Operations that entered a handler but have not yet completed.
+    active_requests: ActiveOperations,
 }
 
 impl NodeStats {
@@ -113,165 +165,109 @@ impl NodeStats {
             l2_hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             backup_misses: AtomicU64::new(0),
-            backup_db_calls: AtomicU64::new(0),
-            db_hits: AtomicU64::new(0),
-            db_not_found: AtomicU64::new(0),
-            db_errors: AtomicU64::new(0),
+            lease_held: AtomicU64::new(0),
             cache_fills: AtomicU64::new(0),
-            cache_latencies_us: Mutex::new(Vec::new()),
-            db_latencies_us: Mutex::new(Vec::new()),
+            fills_rejected: AtomicU64::new(0),
+            cache_latencies_us: Mutex::new(Histogram::new(3).expect("valid histogram")),
+            active_requests: ActiveOperations::default(),
         }
     }
 
-    /// Record a level-1 cache hit. Fast path — two atomic increments + one Vec push.
     fn record_l1_hit(&self, latency_us: u128) {
         self.hits.fetch_add(1, Ordering::Relaxed);
         self.l1_hits.fetch_add(1, Ordering::Relaxed);
-        self.cache_latencies_us.lock().unwrap().push(latency_us);
+        record_latency(&self.cache_latencies_us, latency_us);
     }
 
-    /// Record a level-2 replica hit served through `/backup`.
     fn record_l2_hit(&self, latency_us: u128) {
         self.hits.fetch_add(1, Ordering::Relaxed);
         self.l2_hits.fetch_add(1, Ordering::Relaxed);
-        self.cache_latencies_us.lock().unwrap().push(latency_us);
+        record_latency(&self.cache_latencies_us, latency_us);
     }
 
-    /// Record a cache MISS where Cassandra successfully returned the value.
-    fn record_miss_db_hit(&self, total_us: u128, db_us: u128) {
+    fn record_miss(&self, latency_us: u128) {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        self.db_hits.fetch_add(1, Ordering::Relaxed);
-        self.cache_latencies_us.lock().unwrap().push(total_us);
-        self.db_latencies_us.lock().unwrap().push(db_us);
+        record_latency(&self.cache_latencies_us, latency_us);
     }
 
-    /// Record a cache MISS where Cassandra replied "key not found."
-    fn record_miss_db_not_found(&self, total_us: u128, db_us: u128) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        self.db_not_found.fetch_add(1, Ordering::Relaxed);
-        self.cache_latencies_us.lock().unwrap().push(total_us);
-        self.db_latencies_us.lock().unwrap().push(db_us);
+    fn record_lease_held(&self, latency_us: u128) {
+        self.lease_held.fetch_add(1, Ordering::Relaxed);
+        record_latency(&self.cache_latencies_us, latency_us);
     }
 
-    /// Record a cache MISS where Cassandra failed (timeout, overload, etc.).
-    fn record_miss_db_error(&self, total_us: u128, db_us: u128) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        self.db_errors.fetch_add(1, Ordering::Relaxed);
-        self.cache_latencies_us.lock().unwrap().push(total_us);
-        self.db_latencies_us.lock().unwrap().push(db_us);
-    }
-
-    fn record_cache_fill(&self) {
-        self.cache_fills.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Mark a `/backup` request that missed L2 before its Cassandra result is recorded.
-    fn record_backup_miss(&self) {
+    fn record_backup_miss(&self, latency_us: u128) {
         self.backup_misses.fetch_add(1, Ordering::Relaxed);
-        self.backup_db_calls.fetch_add(1, Ordering::Relaxed);
+        record_latency(&self.cache_latencies_us, latency_us);
     }
 
-    /// Record a miss that was deliberately not sent to Cassandra because a
-    /// different request is currently filling the same key.
-    fn record_miss_lease_held(&self, total_us: u128) {
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        self.cache_latencies_us.lock().unwrap().push(total_us);
+    fn record_fill(&self, installed: bool) {
+        if installed {
+            self.cache_fills.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.fills_rejected.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn begin_request(&self) -> ActiveOperation<'_> {
+        self.active_requests.begin()
     }
 
     /// Build a JSON snapshot of the current window and reset everything to zero.
-    ///
-    /// Rust concept: std::mem::take()
-    ///   Moves the Vec out of the Mutex, leaving an empty Vec behind.
-    ///   This is more efficient than .clone() — it's a pointer swap, not a copy.
     ///
     /// Rust concept: .swap(0, Ordering::Relaxed)
     ///   Atomically reads the current value AND sets it to 0 in one step.
     ///   Returns the value that was there before the swap.
     fn snapshot_and_reset(&self) -> serde_json::Value {
-        let hits = self.hits.swap(0, Ordering::Relaxed);
-        let l1_hits = self.l1_hits.swap(0, Ordering::Relaxed);
-        let l2_hits = self.l2_hits.swap(0, Ordering::Relaxed);
-        let misses = self.misses.swap(0, Ordering::Relaxed);
-        let backup_misses = self.backup_misses.swap(0, Ordering::Relaxed);
-        let backup_db_calls = self.backup_db_calls.swap(0, Ordering::Relaxed);
-        let db_hits = self.db_hits.swap(0, Ordering::Relaxed);
-        let db_not_found = self.db_not_found.swap(0, Ordering::Relaxed);
-        let db_errors = self.db_errors.swap(0, Ordering::Relaxed);
-        let cache_fills = self.cache_fills.swap(0, Ordering::Relaxed);
-
-        // Drain the latency vecs — no copying, just a pointer swap
-        let cache_lats = std::mem::take(&mut *self.cache_latencies_us.lock().unwrap());
-        let db_lats = std::mem::take(&mut *self.db_latencies_us.lock().unwrap());
+        // Swap the bounded histogram. A delayed metrics poll does not create
+        // an unbounded vector or a later sort pause.
+        let cache_lats = std::mem::replace(
+            &mut *self.cache_latencies_us.lock().unwrap(),
+            Histogram::new(3).expect("valid histogram"),
+        );
+        let (active_requests, oldest_request_age_us) = self.active_requests.snapshot();
 
         json!({
-            "hits":         hits,
-            "l1_hits":      l1_hits,
-            "l2_hits":      l2_hits,
-            "misses":       misses,
-            "backup_misses": backup_misses,
-            "backup_db_calls": backup_db_calls,
-            "db_hits":      db_hits,
-            "db_not_found": db_not_found,
-            "db_errors":    db_errors,
-            "cache_fills": cache_fills,
+            "hits":           self.hits.swap(0, Ordering::Relaxed),
+            "l1_hits":        self.l1_hits.swap(0, Ordering::Relaxed),
+            "l2_hits":        self.l2_hits.swap(0, Ordering::Relaxed),
+            "misses":         self.misses.swap(0, Ordering::Relaxed),
+            "backup_misses":  self.backup_misses.swap(0, Ordering::Relaxed),
+            "lease_held":     self.lease_held.swap(0, Ordering::Relaxed),
+            "cache_fills":    self.cache_fills.swap(0, Ordering::Relaxed),
+            "fills_rejected": self.fills_rejected.swap(0, Ordering::Relaxed),
+            "active_requests": active_requests,
+            "oldest_request_age_us": oldest_request_age_us,
             "cache_p50_us": percentile(&cache_lats, 0.50),
             "cache_p99_us": percentile(&cache_lats, 0.99),
-            "db_p50_us":    percentile(&db_lats, 0.50),
-            "db_p99_us":    percentile(&db_lats, 0.99),
         })
     }
 }
 
-/// Compute a percentile over a slice of microsecond latency values.
-/// p = 0.99 → p99, p = 0.50 → median (p50).
-fn percentile(lats: &[u128], p: f64) -> u64 {
-    if lats.is_empty() {
-        return 0;
-    }
-    let mut sorted = lats.to_vec();
-    sorted.sort_unstable();
-    let idx = ((sorted.len() as f64 * p).floor() as usize).min(sorted.len() - 1);
-    sorted[idx] as u64
+fn record_latency(histogram: &Mutex<Histogram<u64>>, latency_us: u128) {
+    histogram
+        .lock()
+        .unwrap()
+        .record(u64::try_from(latency_us).unwrap_or(u64::MAX).max(1))
+        .expect("auto-resizing histogram");
 }
 
-// ============================================================
-// Cassandra helper
-//
-// Rust concept: enum with data
-//   Instead of Option<String> (which collapses "not found" and "error"
-//   into the same None), we return a richer type with three outcomes.
-//   This lets us count db_errors separately from db_not_found —
-//   a critical distinction for diagnosing metastable failures.
-// ============================================================
-
-enum DbResult {
-    Hit(String), // Cassandra found the key — value is inside
-    Miss,        // Cassandra replied: key doesn't exist in the DB
-    Error,       // Cassandra failed: timeout, overloaded, connection refused
-}
-
-async fn cassandra_get(session: &Session, key: &str) -> DbResult {
-    // No application-level timeout — Cassandra's own read_request_timeout_in_ms
-    // (configured in cassandra.yaml) governs when queries fail. Under overload,
-    // Cassandra returns a ReadTimeoutException over the CQL wire, which the
-    // scylla driver surfaces as QueryError::DbError → DbResult::Error below.
-    // This is how real-world systems experience Cassandra overload.
-    match session
-        .query("SELECT value FROM kvstore.kv WHERE key = ?", (key,))
-        .await
-    {
-        Err(_db_err) => DbResult::Error, // Cassandra timed out or returned an error
-        Ok(rows) => match rows.maybe_first_row_typed::<(String,)>() {
-            Ok(Some((value,))) => DbResult::Hit(value), // found it
-            Ok(None) => DbResult::Miss,                 // replied but key not there
-            Err(_) => DbResult::Error,                  // malformed response
-        },
-    }
+/// p = 0.99 → p99, p = 0.50 → median (p50). Zero when nothing was recorded.
+fn percentile(lats: &Histogram<u64>, p: f64) -> u64 {
+    (!lats.is_empty())
+        .then(|| lats.value_at_quantile(p))
+        .unwrap_or(0)
 }
 
 // ============================================================
 // HTTP handlers
+//
+// Look-aside: this node never reads the database. It answers from its cache,
+// and the client reads Cassandra on a miss, then sends the value back with
+// `POST /fill/{key}`.
 // ============================================================
+
+/// Header carrying a leased/combined fill lease between node and client.
+const LEASE_HEADER: &str = "x-lease-token";
 
 async fn hello() -> impl Responder {
     HttpResponse::Ok().body("TwinRing node alive!")
@@ -295,17 +291,13 @@ async fn strategy(cache_strategy: web::Data<Arc<String>>) -> impl Responder {
 
 /// GET /stats
 ///
-/// Returns a JSON snapshot of this window's metrics, then resets all
-/// counters so the next poll gets a clean window.
-///
-/// Poll this every N seconds from an experiment binary to get a clean
-/// time-series of cache and DB performance.
+/// Returns a JSON snapshot of this window's cache metrics, then resets all
+/// counters so the next poll gets a clean window. Database metrics are
+/// measured by the client, which is the only component that reads Cassandra.
 async fn stats(node_stats: web::Data<Arc<NodeStats>>) -> impl Responder {
     // Keep this endpoint independent of the cache mutex. In particular, LRU's
     // live_len() scans the cache while holding that mutex; including it here
     // turns an overloaded metrics probe into an additional source of blocking.
-    // Cache size is diagnostic only and is deliberately omitted from benchmark
-    // windows rather than reported as a misleading zero.
     HttpResponse::Ok().json(node_stats.snapshot_and_reset())
 }
 
@@ -315,241 +307,176 @@ async fn flush(cache: web::Data<Arc<dyn CacheBackend>>) -> impl Responder {
     HttpResponse::Ok().json(serde_json::json!({ "cleared_entries": cleared }))
 }
 
-/// Serve a request through the explicit leased-cache state machine.
-async fn get_leased(
-    key: String,
-    cache: &LeasedCache,
-    session: &Session,
-    node_stats: &NodeStats,
-) -> HttpResponse {
-    let request_start = Instant::now();
-
-    match cache.lookup_or_acquire(&key) {
-        LeaseLookup::Hit(value) => {
-            node_stats.record_l1_hit(request_start.elapsed().as_micros());
-            HttpResponse::Ok().body(value)
-        }
-        LeaseLookup::LeaseHeld => {
-            node_stats.record_miss_lease_held(request_start.elapsed().as_micros());
-            HttpResponse::ServiceUnavailable()
-                .insert_header(("Retry-After", "0"))
-                .body("cache fill in progress")
-        }
-        LeaseLookup::LeaseGranted(lease) => {
-            let db_start = Instant::now();
-            match cassandra_get(session, &key).await {
-                DbResult::Hit(value) => {
-                    node_stats.record_miss_db_hit(
-                        request_start.elapsed().as_micros(),
-                        db_start.elapsed().as_micros(),
-                    );
-                    if cache.complete_fill(&lease, value.clone()) {
-                        node_stats.record_cache_fill();
-                        HttpResponse::Ok().body(value)
-                    } else {
-                        HttpResponse::ServiceUnavailable().body("cache fill lease expired")
-                    }
-                }
-                DbResult::Miss => {
-                    cache.abandon_fill(&lease);
-                    node_stats.record_miss_db_not_found(
-                        request_start.elapsed().as_micros(),
-                        db_start.elapsed().as_micros(),
-                    );
-                    HttpResponse::NotFound().finish()
-                }
-                DbResult::Error => {
-                    cache.abandon_fill(&lease);
-                    node_stats.record_miss_db_error(
-                        request_start.elapsed().as_micros(),
-                        db_start.elapsed().as_micros(),
-                    );
-                    HttpResponse::ServiceUnavailable().body("backend unavailable")
-                }
-            }
-        }
-    }
+/// What one L1 lookup found.
+enum L1Lookup {
+    Hit(String),
+    /// Miss: the client reads the database. `Some(token)` means this client
+    /// holds the fill lease (leased/combined) and must send it with the fill.
+    Miss(Option<u64>),
+    /// Another client holds the fill lease: wait and ask again.
+    LeaseHeld,
 }
 
-async fn get_combined(
-    key: String,
-    cache: &CombinedCache,
-    session: &Session,
-    node_stats: &NodeStats,
-) -> HttpResponse {
-    let request_start = Instant::now();
-    match cache.lookup_or_acquire(&key) {
-        CombinedLookup::Hit(value) => {
-            node_stats.record_l1_hit(request_start.elapsed().as_micros());
-            HttpResponse::Ok().body(value)
-        }
-        CombinedLookup::LeaseHeld => {
-            node_stats.record_miss_lease_held(request_start.elapsed().as_micros());
-            HttpResponse::ServiceUnavailable().body("cache fill in progress")
-        }
-        CombinedLookup::LeaseGranted(lease) => {
-            let db_start = Instant::now();
-            match cassandra_get(session, &key).await {
-                DbResult::Hit(value) => {
-                    node_stats.record_miss_db_hit(
-                        request_start.elapsed().as_micros(),
-                        db_start.elapsed().as_micros(),
-                    );
-                    if cache.complete_fill(&lease, value.clone()) {
-                        node_stats.record_cache_fill();
-                        HttpResponse::Ok().body(value)
-                    } else {
-                        HttpResponse::ServiceUnavailable().body("cache fill lease expired")
-                    }
-                }
-                DbResult::Miss => {
-                    cache.abandon_fill(&lease);
-                    node_stats.record_miss_db_not_found(
-                        request_start.elapsed().as_micros(),
-                        db_start.elapsed().as_micros(),
-                    );
-                    HttpResponse::NotFound().finish()
-                }
-                DbResult::Error => {
-                    cache.abandon_fill(&lease);
-                    node_stats.record_miss_db_error(
-                        request_start.elapsed().as_micros(),
-                        db_start.elapsed().as_micros(),
-                    );
-                    HttpResponse::ServiceUnavailable().body("backend unavailable")
-                }
-            }
-        }
-    }
-}
-
+/// GET /get/{key}
+///
+/// - 200 + value: L1 hit.
+/// - 404: miss. The client reads the database and sends the value back with
+///   `POST /fill/{key}`. For leased/combined the 404 carries `x-lease-token`.
+/// - 409: another client is already filling this key; wait and ask again.
 async fn get(
     key: web::Path<String>,
     cache: web::Data<Arc<dyn CacheBackend>>,
     leased_cache: web::Data<Option<Arc<LeasedCache>>>,
     combined_cache: web::Data<Option<Arc<CombinedCache>>>,
-    session: web::Data<Arc<Session>>,
     node_stats: web::Data<Arc<NodeStats>>,
 ) -> impl Responder {
-    if let Some(leased) = leased_cache.get_ref().as_ref() {
-        return get_leased(
-            key.into_inner(),
-            leased,
-            session.get_ref(),
-            node_stats.get_ref(),
-        )
-        .await;
-    }
-    if let Some(combined) = combined_cache.get_ref().as_ref() {
-        return get_combined(
-            key.into_inner(),
-            combined,
-            session.get_ref(),
-            node_stats.get_ref(),
-        )
-        .await;
-    }
-
-    let request_start = Instant::now();
-
-    // Fast path: key is already in memory
-    if let Some(val) = cache.get(&key) {
-        node_stats.record_l1_hit(request_start.elapsed().as_micros());
-        return HttpResponse::Ok().body(val);
-    }
-
-    let db_start = Instant::now();
-    match cassandra_get(&session, &key).await {
-        DbResult::Hit(val) => {
-            // Found in Cassandra → populate cache so next request is a hit
-            node_stats.record_miss_db_hit(
-                request_start.elapsed().as_micros(),
-                db_start.elapsed().as_micros(),
-            );
-            cache.put(key.to_string(), val.clone());
-            node_stats.record_cache_fill();
-            HttpResponse::Ok().body(val)
+    let _request = node_stats.begin_request();
+    let started = Instant::now();
+    let lookup = if let Some(leased) = leased_cache.get_ref().as_ref() {
+        match leased.lookup_or_acquire(&key) {
+            LeaseLookup::Hit(value) => L1Lookup::Hit(value),
+            LeaseLookup::LeaseGranted(lease) => L1Lookup::Miss(Some(lease.token())),
+            LeaseLookup::LeaseHeld => L1Lookup::LeaseHeld,
         }
-        DbResult::Miss => {
-            // Key doesn't exist anywhere
-            node_stats.record_miss_db_not_found(
-                request_start.elapsed().as_micros(),
-                db_start.elapsed().as_micros(),
-            );
-            HttpResponse::NotFound().finish()
+    } else if let Some(combined) = combined_cache.get_ref().as_ref() {
+        match combined.lookup_or_acquire(&key) {
+            CombinedLookup::Hit(value) => L1Lookup::Hit(value),
+            CombinedLookup::LeaseGranted(lease) => L1Lookup::Miss(Some(lease.token())),
+            CombinedLookup::LeaseHeld => L1Lookup::LeaseHeld,
         }
-        DbResult::Error => {
-            // Cassandra failed — 503 tells the client to retry or route elsewhere.
-            // When db_errors spikes in /stats, the feedback loop is active.
-            node_stats.record_miss_db_error(
-                request_start.elapsed().as_micros(),
-                db_start.elapsed().as_micros(),
-            );
-            HttpResponse::ServiceUnavailable().body("backend unavailable")
+    } else {
+        cache.get(&key).map_or(L1Lookup::Miss(None), L1Lookup::Hit)
+    };
+
+    let elapsed_us = started.elapsed().as_micros();
+    match lookup {
+        L1Lookup::Hit(value) => {
+            node_stats.record_l1_hit(elapsed_us);
+            HttpResponse::Ok().body(value)
+        }
+        L1Lookup::Miss(token) => {
+            node_stats.record_miss(elapsed_us);
+            let mut response = HttpResponse::NotFound();
+            if let Some(token) = token {
+                response.insert_header((LEASE_HEADER, token.to_string()));
+            }
+            response.finish()
+        }
+        L1Lookup::LeaseHeld => {
+            node_stats.record_lease_held(elapsed_us);
+            HttpResponse::Conflict().body("cache fill in progress")
         }
     }
 }
 
 /// GET /backup/{key}
 ///
-/// The experiment client calls this only after it cannot reach the key's L1
-/// primary. Dual-ring checks its designated L2 replica store first; an L2 hit
-/// promotes the requested value into L1. A replica miss follows the ordinary
-/// read-through path to Cassandra.
+/// The client calls this only when it cannot reach the key's L1 primary, and
+/// only for strategies with level-2 replicas (dual-ring, combined). A replica
+/// held by this node — as the key's designated backup — is promoted into L1
+/// and returned (200). Otherwise 404: the client reads the database and does
+/// not cache the value anywhere.
 async fn get_backup(
     key: web::Path<String>,
-    cache: web::Data<Arc<dyn CacheBackend>>,
     dual_ring: web::Data<Option<Arc<DualRingCache>>>,
     combined: web::Data<Option<Arc<CombinedCache>>>,
-    session: web::Data<Arc<Session>>,
     node_stats: web::Data<Arc<NodeStats>>,
 ) -> impl Responder {
-    let request_start = Instant::now();
-    if let Some(dual_ring) = dual_ring.get_ref().as_ref() {
-        if let Some(value) = dual_ring.get_from_backup(&key) {
-            node_stats.record_l2_hit(request_start.elapsed().as_micros());
-            return HttpResponse::Ok().body(value);
-        }
+    let _request = node_stats.begin_request();
+    let started = Instant::now();
+    let replica = if let Some(dual_ring) = dual_ring.get_ref().as_ref() {
+        dual_ring.get_from_backup(&key)
     } else if let Some(combined) = combined.get_ref().as_ref() {
-        if let Some(value) = combined.get_from_backup(&key) {
-            node_stats.record_l2_hit(request_start.elapsed().as_micros());
-            return HttpResponse::Ok().body(value);
-        }
-    } else if let Some(value) = cache.get(&key) {
-        // The same client fallback is used for every strategy. Backends without
-        // an L2 store simply treat this as an ordinary cache lookup on a healthy
-        // failover node before going to Cassandra.
-        node_stats.record_l1_hit(request_start.elapsed().as_micros());
-        return HttpResponse::Ok().body(value);
-    }
-
-    node_stats.record_backup_miss();
-    let db_start = Instant::now();
-    match cassandra_get(&session, &key).await {
-        DbResult::Hit(value) => {
-            node_stats.record_miss_db_hit(
-                request_start.elapsed().as_micros(),
-                db_start.elapsed().as_micros(),
-            );
-            cache.put(key.to_string(), value.clone());
-            node_stats.record_cache_fill();
+        combined.get_from_backup(&key)
+    } else {
+        None
+    };
+    match replica {
+        Some(value) => {
+            node_stats.record_l2_hit(started.elapsed().as_micros());
             HttpResponse::Ok().body(value)
         }
-        DbResult::Miss => {
-            node_stats.record_miss_db_not_found(
-                request_start.elapsed().as_micros(),
-                db_start.elapsed().as_micros(),
-            );
+        None => {
+            node_stats.record_backup_miss(started.elapsed().as_micros());
             HttpResponse::NotFound().finish()
         }
-        DbResult::Error => {
-            node_stats.record_miss_db_error(
-                request_start.elapsed().as_micros(),
-                db_start.elapsed().as_micros(),
-            );
-            HttpResponse::ServiceUnavailable().body("backend unavailable")
-        }
     }
+}
+
+/// Read and parse the optional lease token header.
+fn lease_token(request: &HttpRequest) -> Result<Option<u64>, HttpResponse> {
+    match request.headers().get(LEASE_HEADER) {
+        None => Ok(None),
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .map(Some)
+            .ok_or_else(|| HttpResponse::BadRequest().body("invalid lease token")),
+    }
+}
+
+/// POST /fill/{key}  (body = value the client read from the database)
+///
+/// Leased/combined require the lease token from the 404; a stale token is
+/// refused with 409 so a slow client cannot overwrite a newer fill. Other
+/// strategies install the value directly.
+async fn fill(
+    request: HttpRequest,
+    key: web::Path<String>,
+    body: String,
+    cache: web::Data<Arc<dyn CacheBackend>>,
+    leased_cache: web::Data<Option<Arc<LeasedCache>>>,
+    combined_cache: web::Data<Option<Arc<CombinedCache>>>,
+    node_stats: web::Data<Arc<NodeStats>>,
+) -> impl Responder {
+    let token = match lease_token(&request) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let key = key.into_inner();
+    let installed = if let Some(leased) = leased_cache.get_ref().as_ref() {
+        let Some(token) = token else {
+            return HttpResponse::BadRequest().body("leased fills require a lease token");
+        };
+        leased.complete_fill(&Lease::from_token(key, token), body)
+    } else if let Some(combined) = combined_cache.get_ref().as_ref() {
+        let Some(token) = token else {
+            return HttpResponse::BadRequest().body("combined fills require a lease token");
+        };
+        combined.complete_fill(&CombinedLease::from_token(key, token), body)
+    } else {
+        cache.put(key, body);
+        true
+    };
+    node_stats.record_fill(installed);
+    if installed {
+        HttpResponse::Ok().finish()
+    } else {
+        HttpResponse::Conflict().body("fill lease expired or replaced")
+    }
+}
+
+/// POST /abandon/{key}
+///
+/// Leased/combined: release the caller's lease after its database read failed,
+/// so a waiting client can take over immediately instead of after expiry.
+async fn abandon(
+    request: HttpRequest,
+    key: web::Path<String>,
+    leased_cache: web::Data<Option<Arc<LeasedCache>>>,
+    combined_cache: web::Data<Option<Arc<CombinedCache>>>,
+) -> impl Responder {
+    let Ok(Some(token)) = lease_token(&request) else {
+        return HttpResponse::BadRequest().body("abandon requires a lease token");
+    };
+    let key = key.into_inner();
+    if let Some(leased) = leased_cache.get_ref().as_ref() {
+        leased.abandon_fill(&Lease::from_token(key, token));
+    } else if let Some(combined) = combined_cache.get_ref().as_ref() {
+        combined.abandon_fill(&CombinedLease::from_token(key, token));
+    }
+    HttpResponse::Ok().finish()
 }
 
 /// POST /put/{key}  (request body = value string)
@@ -669,33 +596,7 @@ async fn replace_ring_members(
 #[actix_web::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-
-    // Read Cassandra connection details from environment variables.
-    // docker-compose sets CASSANDRA_HOST and CASSANDRA_PORT automatically.
-    // Defaults work for local development without Docker.
-    let cassandra_host = env::var("CASSANDRA_HOST").unwrap_or_else(|_| "localhost".to_string());
-    let cassandra_port = env::var("CASSANDRA_PORT").unwrap_or_else(|_| "9042".to_string());
-    let known_node = format!("{}:{}", cassandra_host, cassandra_port);
-
-    // Driver timeout set just above Cassandra's read_request_timeout (100ms in cassandra.yaml).
-    // Under overload Cassandra fires ReadTimeoutException at 100ms — driver receives it and
-    // returns Err → DbResult::Error. Setting the driver timeout to 120ms lets Cassandra's
-    // server-side exception surface cleanly rather than the driver cutting the connection first.
-    // This is the key signal for the metastable feedback loop: when db_errors spikes,
-    // the cache cannot fill fast enough and the system stays stuck.
-    let execution_profile = ExecutionProfile::builder()
-        .request_timeout(Some(Duration::from_millis(120)))
-        .build();
-
-    println!("🔌 Connecting to Cassandra at {}", known_node);
-    let session: Arc<Session> = Arc::new(
-        SessionBuilder::new()
-            .known_node(&known_node)
-            .default_execution_profile_handle(execution_profile.into_handle())
-            .build()
-            .await?,
-    );
-    println!("✅ Cassandra connected");
+    let hot_store_dir = args.hot_store_dir();
 
     let logger = args.log.as_deref().map(CsvLogger::new);
 
@@ -749,13 +650,17 @@ async fn main() -> Result<()> {
             };
             let ring = DualRing::new(members)
                 .expect("dual-ring requires at least two distinct cache servers");
-            let c = Arc::new(DualRingCache::new(
-                Duration::from_secs(args.ttl),
-                args.max_entries,
-                args.hot_top_k,
-                server_index,
-                ring,
-            ));
+            let c = Arc::new(
+                DualRingCache::new(
+                    Duration::from_secs(args.ttl),
+                    args.max_entries,
+                    args.hot_fraction,
+                    server_index,
+                    ring,
+                    &hot_store_dir,
+                )
+                .expect("cannot open the hot-store folder"),
+            );
             c.spawn_replication_task(Duration::from_secs(args.replicate_interval));
             dual_ring_cache = Some(Arc::clone(&c));
             combined_cache = None;
@@ -790,13 +695,17 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "3".into())
                 .parse()
                 .expect("CLUSTER_SIZE must be an integer");
-            let c = Arc::new(CombinedCache::new(
-                Duration::from_secs(args.ttl),
-                args.max_entries,
-                args.hot_top_k,
-                server_index,
-                DualRing::new(0..server_count).expect("combined requires at least two servers"),
-            ));
+            let c = Arc::new(
+                CombinedCache::new(
+                    Duration::from_secs(args.ttl),
+                    args.max_entries,
+                    args.hot_fraction,
+                    server_index,
+                    DualRing::new(0..server_count).expect("combined requires at least two servers"),
+                    &hot_store_dir,
+                )
+                .expect("cannot open the hot-store folder"),
+            );
             c.spawn_replication_task(Duration::from_secs(args.replicate_interval));
             dual_ring_cache = None;
             combined_cache = Some(Arc::clone(&c));
@@ -821,14 +730,24 @@ async fn main() -> Result<()> {
     let strategy_data: Arc<String> = Arc::new(cache_strategy.clone());
 
     println!(
-        "🚀 TwinRing node starting on port {} (strategy={}, TTL={}s, max_entries={})",
-        args.port, cache_strategy, args.ttl, args.max_entries
+        "🚀 TwinRing node starting on port {} (metrics port {}, strategy={}, TTL={}s, max_entries={})",
+        args.port, args.metrics_port, cache_strategy, args.ttl, args.max_entries
     );
 
-    HttpServer::new(move || {
+    let metrics_stats = Arc::clone(&node_stats);
+    let metrics_server = HttpServer::new(move || {
+        App::new()
+            .app_data(web::Data::new(Arc::clone(&metrics_stats)))
+            .route("/stats", web::get().to(stats))
+    })
+    .workers(1)
+    .backlog(128)
+    .bind(("0.0.0.0", args.metrics_port))?
+    .run();
+
+    let data_server = HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(Arc::clone(&cache)))
-            .app_data(web::Data::new(session.clone()))
             .app_data(web::Data::new(node_stats.clone()))
             .app_data(web::Data::new(dual_ring_data.clone()))
             .app_data(web::Data::new(combined_data.clone()))
@@ -840,6 +759,8 @@ async fn main() -> Result<()> {
             .route("/flush", web::post().to(flush))
             .route("/get/{key}", web::get().to(get))
             .route("/backup/{key}", web::get().to(get_backup))
+            .route("/fill/{key}", web::post().to(fill))
+            .route("/abandon/{key}", web::post().to(abandon))
             .route("/put/{key}", web::post().to(put))
             .route("/delete/{key}", web::delete().to(delete))
             .route("/replicate", web::post().to(replicate))
@@ -853,8 +774,8 @@ async fn main() -> Result<()> {
     .max_connection_rate(250_000)
     .keep_alive(actix_web::http::KeepAlive::Os)
     .bind(("0.0.0.0", args.port))?
-    .run()
-    .await?;
+    .run();
 
+    tokio::try_join!(metrics_server, data_server)?;
     Ok(())
 }

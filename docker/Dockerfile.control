@@ -1,5 +1,6 @@
 # ---- Builder Stage ----
-FROM rustlang/rust:nightly AS builder
+# Same Debian release as the runtime stage, so glibc versions always match.
+FROM rust:1-bookworm AS builder
 WORKDIR /app
 
 # Copy source

@@ -5,7 +5,7 @@ import { STRATEGY_COLORS } from "../lib/load_csv.mjs";
 import { buildAnnotations } from "../lib/annotations.mjs";
 import { getCanvas } from "../lib/canvas.mjs";
 
-export async function renderThroughput(bySecond, faultStart, faultEnd, strategies, summaries, outDir) {
+export async function renderThroughput(bySecond, faultStart, faultEnd, runEnd, strategies, summaries, outDir) {
   const { datasets } = extractSeries(bySecond, strategies, "throughput_rps");
   const annotations = buildAnnotations(faultStart, faultEnd, summaries, "baseline_throughput_rps", "throughput baseline");
 
@@ -25,12 +25,12 @@ export async function renderThroughput(bySecond, faultStart, faultEnd, strategie
     options: {
       animation: false,
       plugins: {
-        title: { display: true, text: "Throughput over time (RPS, all nodes combined)" },
+        title: { display: true, text: "Cache-node handled request rate (RPS, all nodes combined)" },
         legend: { position: "top" },
         annotation: { annotations },
       },
       scales: {
-        x: { type: "linear", title: { display: true, text: "Elapsed seconds" } },
+        x: { type: "linear", max: runEnd, title: { display: true, text: "Elapsed seconds" } },
         y: { title: { display: true, text: "Requests / second" }, beginAtZero: true },
       },
     },
