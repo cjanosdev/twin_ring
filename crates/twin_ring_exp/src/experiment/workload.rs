@@ -74,11 +74,16 @@ pub(super) enum RequestFailure {
     Other,
 }
 
+/// A failure to *connect* means the node is down or unreachable, whether it
+/// refused the connection or the attempt timed out with no reply: crashed
+/// machines usually go silent, and some networks drop refusals. Only a
+/// timeout on an established connection means the node is alive but slow.
+/// Connect is checked first because a connect timeout is reported as both.
 fn classify_request_error(error: &reqwest::Error) -> RequestFailure {
-    if error.is_timeout() {
-        RequestFailure::Timeout
-    } else if error.is_connect() {
+    if error.is_connect() {
         RequestFailure::Connection
+    } else if error.is_timeout() {
+        RequestFailure::Timeout
     } else {
         RequestFailure::Other
     }

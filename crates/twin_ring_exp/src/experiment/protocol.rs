@@ -230,6 +230,11 @@ async fn run_protocol(
         // the runner off from every node, the control API and Cassandra.
         Client::builder()
             .timeout(Duration::from_millis(cfg.request_timeout_ms))
+            // Opening a connection gets half the cache deadline (5 ms on the
+            // VMs, 25 ms locally). On a LAN a healthy node connects in well
+            // under 1 ms, so a connect timeout means the node is unreachable,
+            // and the read fails over like a refused connection.
+            .connect_timeout(Duration::from_millis((cfg.cache_timeout_ms / 2).max(1)))
             .build()?,
     );
     let preflight_client = Client::builder().timeout(Duration::from_secs(10)).build()?;
