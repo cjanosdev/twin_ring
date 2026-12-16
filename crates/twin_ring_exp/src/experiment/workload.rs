@@ -12,6 +12,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Zipf};
 use reqwest::Client;
 use scylla::execution_profile::ExecutionProfile;
+use scylla::transport::errors::QueryError;
 use scylla::{Session, SessionBuilder};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -370,18 +371,21 @@ impl DbReader {
         })
     }
 
-    async fn read(&self, key: &str) -> DbRead {
+    /// Read one key. The flag is true when the driver gave up waiting
+    /// (client-side timeout): Cassandra may still be working on that query.
+    async fn read(&self, key: &str) -> (DbRead, bool) {
         let session =
             &self.sessions[self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len()];
         match session
             .query("SELECT value FROM kvstore.kv WHERE key = ?", (key,))
             .await
         {
-            Err(_) => DbRead::Error,
+            Err(QueryError::RequestTimeout(_)) => (DbRead::Error, true),
+            Err(_) => (DbRead::Error, false),
             Ok(rows) => match rows.maybe_first_row_typed::<(String,)>() {
-                Ok(Some((value,))) => DbRead::Found(value),
-                Ok(None) => DbRead::NotFound,
-                Err(_) => DbRead::Error,
+                Ok(Some((value,))) => (DbRead::Found(value), false),
+                Ok(None) => (DbRead::NotFound, false),
+                Err(_) => (DbRead::Error, false),
             },
         }
     }
@@ -444,7 +448,10 @@ impl ReadPath for HttpReadPath<'_> {
     async fn read_db(&self) -> (DbRead, Duration) {
         let _active = self.stats.begin_db_call();
         let started = tokio::time::Instant::now();
-        let value = self.db.read(self.key).await;
+        let (value, client_timeout) = self.db.read(self.key).await;
+        if client_timeout {
+            self.stats.db_client_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
         (value, started.elapsed())
     }
 
@@ -506,6 +513,9 @@ struct RequestCounters {
     /// Latency restricted to completed successful reads; this remains the
     /// recovery metric because a fast failure is not healthy service.
     success_latency: Histogram<u64>,
+    /// Successful reads timed from when they were *scheduled* to be sent, so
+    /// any delay inside the runner is included (no coordinated omission).
+    success_latency_intended: Histogram<u64>,
 
     // How reads were served.
     l1_hits: u64,
@@ -541,6 +551,7 @@ impl Default for RequestCounters {
             slow_completed: 0,
             completed_latency: Histogram::new(3).expect("valid histogram precision"),
             success_latency: Histogram::new(3).expect("valid histogram precision"),
+            success_latency_intended: Histogram::new(3).expect("valid histogram precision"),
             l1_hits: 0,
             backup_hits: 0,
             backup_misses: 0,
@@ -580,6 +591,9 @@ pub struct RequestWindow {
     pub completed_latency_p95_us: Option<u64>,
     /// p95 across successful logical reads, including failover and body read.
     pub success_latency_p95_us: Option<u64>,
+    /// The same p95, timed from each read's scheduled send time. It matches
+    /// `success_latency_p95_us` closely whenever the runner keeps up.
+    pub success_latency_intended_p95_us: Option<u64>,
 
     /// Reads answered by the key's L1 node.
     pub l1_hits: u64,
@@ -652,6 +666,7 @@ impl RequestCounters {
             slow_completed: self.slow_completed,
             completed_latency_p95_us: quantile(&self.completed_latency, 0.95),
             success_latency_p95_us: quantile(&self.success_latency, 0.95),
+            success_latency_intended_p95_us: quantile(&self.success_latency_intended, 0.95),
             l1_hits: self.l1_hits,
             backup_hits: self.backup_hits,
             backup_misses: self.backup_misses,
@@ -698,6 +713,10 @@ impl RequestCounters {
         for (mine, theirs) in [
             (&mut self.completed_latency, other.completed_latency),
             (&mut self.success_latency, other.success_latency),
+            (
+                &mut self.success_latency_intended,
+                other.success_latency_intended,
+            ),
             (&mut self.db_latency, other.db_latency),
         ] {
             mine.add(theirs).expect("matching histogram precision");
@@ -716,6 +735,80 @@ pub struct ClientSample {
     /// Client database reads still running when the window closed.
     pub active_db_calls: usize,
     pub oldest_db_call_age_us: Option<u64>,
+    /// Whether the load generator itself kept up in this window.
+    #[serde(default)]
+    pub runner: RunnerWindow,
+}
+
+/// When a window counts as "runner-limited": the load generator's own delay
+/// was large enough to affect cache-timeout results. Derived from the cache
+/// timeout so it scales with it (10 ms on the VMs, 50 ms in local Docker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RunnerLagLimits {
+    /// p99 delay between a read's scheduled send time and its start.
+    pub start_delay_p99_us: u64,
+    /// Any single scheduler tick this late is a stall.
+    pub tick_late_us: u64,
+}
+
+impl RunnerLagLimits {
+    /// p99 start delay above a tenth of the cache timeout, or any scheduler
+    /// stall as long as the cache timeout itself.
+    pub fn for_cache_timeout(cache_timeout: Duration) -> Self {
+        let timeout_us = u64::try_from(cache_timeout.as_micros()).unwrap_or(u64::MAX);
+        Self {
+            start_delay_p99_us: (timeout_us / 10).max(100),
+            tick_late_us: timeout_us.max(1_000),
+        }
+    }
+}
+
+impl Default for RunnerLagLimits {
+    fn default() -> Self {
+        Self::for_cache_timeout(Duration::from_millis(10))
+    }
+}
+
+/// The load generator's own health in one window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RunnerWindow {
+    /// Delay between a read's scheduled send time and when it actually started.
+    pub start_delay_p99_us: Option<u64>,
+    pub start_delay_max_us: Option<u64>,
+    /// The latest any scheduler tick fired, beyond its 1 ms period.
+    pub tick_late_max_us: u64,
+    /// True when either delay passed `RunnerLagLimits`: the runner, not the
+    /// system under test, may have shaped this window.
+    pub limited: bool,
+    /// The runner process's resident memory at the end of the window (Linux).
+    pub rss_bytes: Option<u64>,
+    /// Reads the scheduler still holds: running, or finished but not yet
+    /// cleaned up. Far above `in_flight` would mean finished reads pile up.
+    pub unjoined_tasks: usize,
+    /// Database reads the driver gave up on (120 ms); Cassandra may still be
+    /// working on them, and the driver keeps tracking them until it answers.
+    pub db_client_timeouts: u64,
+}
+
+impl RunnerWindow {
+    fn evaluate(&mut self, limits: RunnerLagLimits) {
+        self.limited = self
+            .start_delay_p99_us
+            .is_some_and(|p99| p99 > limits.start_delay_p99_us)
+            || self.tick_late_max_us > limits.tick_late_us;
+    }
+}
+
+/// Resident memory of this process, from `/proc` (None on other systems).
+fn process_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_vm_rss_bytes(&status)
+}
+
+fn parse_vm_rss_bytes(status: &str) -> Option<u64> {
+    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
 }
 
 #[derive(Debug, Default)]
@@ -754,9 +847,21 @@ impl InFlightRead {
         self.finish_report(&ReadReport::new(outcome), elapsed);
     }
 
-    pub(super) fn finish_report(mut self, report: &ReadReport, elapsed: Duration) {
+    #[cfg(test)]
+    pub(super) fn finish_report(self, report: &ReadReport, elapsed: Duration) {
+        self.finish_report_timed(report, elapsed, elapsed);
+    }
+
+    /// `since_intended` is measured from the read's scheduled send time.
+    pub(super) fn finish_report_timed(
+        mut self,
+        report: &ReadReport,
+        elapsed: Duration,
+        since_intended: Duration,
+    ) {
         let mut phase = self.stats.phase.lock().unwrap();
-        self.stats.record_report(self.primary, report, elapsed);
+        self.stats
+            .record_report_timed(self.primary, report, elapsed, since_intended);
         phase.finish(self.generation);
         self.finished = true;
     }
@@ -779,6 +884,12 @@ pub struct WorkloadStats {
     /// Start times of the client's database reads that are still running.
     db_calls: Mutex<BTreeMap<u64, std::time::Instant>>,
     next_db_call: AtomicU64,
+    // The runner's own health (see `RunnerWindow`).
+    lag_limits: RunnerLagLimits,
+    start_delay: Mutex<Histogram<u64>>,
+    tick_late_max_us: AtomicU64,
+    unjoined_tasks: AtomicUsize,
+    db_client_timeouts: AtomicU64,
 }
 
 /// Removes one running database read from `WorkloadStats` when dropped.
@@ -795,6 +906,10 @@ impl Drop for DbCallGuard<'_> {
 
 impl WorkloadStats {
     pub fn new(node_count: usize) -> Arc<Self> {
+        Self::with_lag_limits(node_count, RunnerLagLimits::default())
+    }
+
+    pub fn with_lag_limits(node_count: usize, lag_limits: RunnerLagLimits) -> Arc<Self> {
         Arc::new(Self {
             nodes: (0..node_count)
                 .map(|_| Mutex::new(RequestCounters::default()))
@@ -804,7 +919,47 @@ impl WorkloadStats {
             failed: AtomicUsize::new(0),
             db_calls: Mutex::new(BTreeMap::new()),
             next_db_call: AtomicU64::new(0),
+            lag_limits,
+            start_delay: Mutex::new(Histogram::new(3).expect("valid histogram precision")),
+            tick_late_max_us: AtomicU64::new(0),
+            unjoined_tasks: AtomicUsize::new(0),
+            db_client_timeouts: AtomicU64::new(0),
         })
+    }
+
+    /// How long a read waited between its scheduled send time and its start.
+    fn record_start_delay(&self, delay: Duration) {
+        let micros = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX).max(1);
+        self.start_delay
+            .lock()
+            .unwrap()
+            .record(micros)
+            .expect("auto-resizing latency histogram");
+    }
+
+    /// How late a scheduler tick fired beyond its period.
+    fn record_tick_late(&self, late: Duration) {
+        let micros = u64::try_from(late.as_micros()).unwrap_or(u64::MAX);
+        self.tick_late_max_us.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    fn runner_window(&self) -> RunnerWindow {
+        let start_delay = std::mem::replace(
+            &mut *self.start_delay.lock().unwrap(),
+            Histogram::new(3).expect("valid histogram precision"),
+        );
+        let mut window = RunnerWindow {
+            start_delay_p99_us: (!start_delay.is_empty())
+                .then(|| start_delay.value_at_quantile(0.99)),
+            start_delay_max_us: (!start_delay.is_empty()).then(|| start_delay.max()),
+            tick_late_max_us: self.tick_late_max_us.swap(0, Ordering::Relaxed),
+            limited: false,
+            rss_bytes: process_rss_bytes(),
+            unjoined_tasks: self.unjoined_tasks.load(Ordering::Relaxed),
+            db_client_timeouts: self.db_client_timeouts.swap(0, Ordering::Relaxed),
+        };
+        window.evaluate(self.lag_limits);
+        window
     }
 
     pub fn begin_phase(&self) {
@@ -870,7 +1025,18 @@ impl WorkloadStats {
         self.record_report(primary, &ReadReport::new(outcome), elapsed);
     }
 
-    fn record_report(&self, primary: usize, report: &ReadReport, elapsed: Duration) {
+    #[cfg(test)]
+    pub(super) fn record_report(&self, primary: usize, report: &ReadReport, elapsed: Duration) {
+        self.record_report_timed(primary, report, elapsed, elapsed);
+    }
+
+    fn record_report_timed(
+        &self,
+        primary: usize,
+        report: &ReadReport,
+        elapsed: Duration,
+        since_intended: Duration,
+    ) {
         let mut counters = self.nodes[primary].lock().unwrap();
         let micros = u64::try_from(elapsed.as_micros())
             .unwrap_or(u64::MAX)
@@ -888,6 +1054,13 @@ impl WorkloadStats {
                 counters
                     .success_latency
                     .record(micros)
+                    .expect("auto-resizing latency histogram");
+                let intended_micros = u64::try_from(since_intended.as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(micros);
+                counters
+                    .success_latency_intended
+                    .record(intended_micros)
                     .expect("auto-resizing latency histogram");
             }
             RequestOutcome::HttpError => counters.http_errors += 1,
@@ -978,6 +1151,7 @@ impl WorkloadStats {
             prior_phase_finished,
             active_db_calls,
             oldest_db_call_age_us,
+            runner: self.runner_window(),
         }
     }
 }
@@ -1235,15 +1409,20 @@ pub fn spawn_scheduler(
             tokio::select! {
                 _ = tick.tick() => {
                     let now = Instant::now();
+                    let gap = now.saturating_duration_since(last_tick);
+                    stats.record_tick_late(gap.saturating_sub(SCHEDULER_TICK));
                     // A suspended or starved host invalidates the measurement;
                     // do not answer it with an enormous catch-up burst.
-                    let elapsed = now
-                        .saturating_duration_since(last_tick)
-                        .min(Duration::from_secs(1));
+                    let elapsed = gap.min(Duration::from_secs(1));
+                    let window_start = now - elapsed;
                     last_tick = now;
                     let scheduled_rate = target_rps.load(Ordering::Relaxed);
                     let due = pacer.arrivals(scheduled_rate, elapsed);
-                    for _ in 0..due {
+                    for arrival in 0..due {
+                        // When this read was due: arrivals are spread evenly
+                        // across the time since the previous tick.
+                        let intended = window_start
+                            + elapsed.mul_f64((arrival + 1) as f64 / due as f64);
                         let phase = phase_rx.borrow().clone();
                         // A configured fault working-set shift applies throughout
                         // the fault, including an outage. Owner targeting is layered
@@ -1295,6 +1474,7 @@ pub fn spawn_scheduler(
                         let cache_timeout = access.cache_timeout;
                         reads.spawn(async move {
                             let started = Instant::now();
+                            stats.record_start_delay(started.saturating_duration_since(intended));
                             let path = HttpReadPath {
                                 client: &client,
                                 cache_timeout,
@@ -1310,7 +1490,11 @@ pub fn spawn_scheduler(
                             // The read ends when the client has its value. The
                             // write-back to L1 follows and is counted separately.
                             let pending_fill = report.pending_fill.take();
-                            read.finish_report(&report, started.elapsed());
+                            read.finish_report_timed(
+                                &report,
+                                started.elapsed(),
+                                intended.elapsed(),
+                            );
                             if let Some((value, token)) = pending_fill {
                                 let result = path.fill(value, token).await;
                                 stats.record_fill(primary, result);
@@ -1318,6 +1502,11 @@ pub fn spawn_scheduler(
                             drop(permit);
                         });
                     }
+                    // Release every finished read now. Joining one per loop
+                    // pass let finished reads (and their memory) pile up
+                    // whenever many completed at once.
+                    while reads.try_join_next().is_some() {}
+                    stats.unjoined_tasks.store(reads.len(), Ordering::Relaxed);
                 }
                 result = reads.join_next(), if !reads.is_empty() => {
                     let _ = result;

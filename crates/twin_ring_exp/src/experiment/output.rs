@@ -5,7 +5,10 @@ use super::outage::OutageEvents;
 use super::recovery::{RecoveryTracker, RunOutcome};
 use super::scenario::Scenario;
 use super::settings::ExperimentSettings;
+use super::workload::RunnerLagLimits;
 use crate::measurements::MeasurementRound;
+use std::collections::BTreeMap;
+use std::time::Duration;
 use anyhow::Result;
 use serde_json::json;
 use std::io::{BufWriter, Write};
@@ -86,8 +89,15 @@ pub fn print_window(w: &MeasurementRound) {
             .collect::<Vec<_>>()
             .join(",")
     });
+    let runner = &w.client.runner;
+    let runner_lag = runner
+        .start_delay_p99_us
+        .map_or_else(|| "unobserved".into(), |v| format!("{v}µs"));
+    let runner_rss = runner
+        .rss_bytes
+        .map_or_else(|| "unobserved".into(), |v| format!("{}MB", v / (1024 * 1024)));
     println!(
-        "  [{}] offered_rps={offered:.0} admitted_rps={admitted:.0} successful_rps={goodput:.0} client_success_p95={success_latency} client_completed_p95={completed_latency} db_reads_rps={db_reads_per_sec:.0} (after_miss={db_after_miss_per_sec:.0} failover={db_after_failover_per_sec:.0}) db_errors={} backup_hits={} lease_waits={} cache_timeouts={} cache_fills_rps={fills_per_sec:.0} active_cache={active_requests} oldest_cache={oldest_request} active_db={active_db_calls} oldest_db={oldest_db_call} request_errors={} shed={} in_flight={} missing_nodes={} cassandra_sentinel={}{}{}",
+        "  [{}] offered_rps={offered:.0} admitted_rps={admitted:.0} successful_rps={goodput:.0} client_success_p95={success_latency} runner_lag_p99={runner_lag} runner_rss={runner_rss} client_completed_p95={completed_latency} db_reads_rps={db_reads_per_sec:.0} (after_miss={db_after_miss_per_sec:.0} failover={db_after_failover_per_sec:.0}) db_errors={} backup_hits={} lease_waits={} cache_timeouts={} cache_fills_rps={fills_per_sec:.0} active_cache={active_requests} oldest_cache={oldest_request} active_db={active_db_calls} oldest_db={oldest_db_call} request_errors={} shed={} in_flight={} missing_nodes={} cassandra_sentinel={}{}{}",
         w.phase,
         client.db_errors,
         client.backup_hits,
@@ -101,6 +111,44 @@ pub fn print_window(w: &MeasurementRound) {
         probe_detail.map_or_else(String::new, |detail| format!(" probes={detail}")),
         cassandra_pressure,
     );
+    if runner.limited {
+        println!(
+            "  ⚠ RUNNER FELL BEHIND in this window (start delay p99={runner_lag}, worst tick {}µs late): the load generator, not the system, may have shaped it",
+            runner.tick_late_max_us
+        );
+    }
+}
+
+/// Did the load generator keep up? Every window after warmup must be free of
+/// runner lag for the run to count as valid; nothing is corrected afterwards.
+pub(super) fn runner_health(
+    settings: &ExperimentSettings,
+    measurements: &[MeasurementRound],
+) -> serde_json::Value {
+    let limits =
+        RunnerLagLimits::for_cache_timeout(Duration::from_millis(settings.cache_timeout_ms));
+    let mut limited_by_phase: BTreeMap<&str, usize> = BTreeMap::new();
+    for round in measurements.iter().filter(|round| round.client.runner.limited) {
+        *limited_by_phase.entry(round.phase.as_str()).or_default() += 1;
+    }
+    let limited_after_warmup: usize = limited_by_phase
+        .iter()
+        .filter(|(phase, _)| **phase != "warmup")
+        .map(|(_, count)| count)
+        .sum();
+    let runners = || measurements.iter().map(|round| &round.client.runner);
+    json!({
+        "check": "runner_lag_v1",
+        "limits": limits,
+        "valid": limited_after_warmup == 0,
+        "limited_windows_after_warmup": limited_after_warmup,
+        "limited_windows_by_phase": limited_by_phase,
+        "worst_start_delay_p99_us": runners().filter_map(|r| r.start_delay_p99_us).max(),
+        "worst_tick_late_us": runners().map(|r| r.tick_late_max_us).max(),
+        "max_rss_bytes": runners().filter_map(|r| r.rss_bytes).max(),
+        "max_unjoined_tasks": runners().map(|r| r.unjoined_tasks).max(),
+        "db_client_timeouts": runners().map(|r| r.db_client_timeouts).sum::<u64>(),
+    })
 }
 
 pub struct Summary<'a> {
@@ -169,6 +217,7 @@ pub(super) fn summary_value(s: &Summary<'_>) -> serde_json::Value {
         "first_degraded_ms": s.tracker.first_degraded_ms,
         "relapse_times_ms": s.tracker.relapse_times_ms,
         "assessments": s.tracker.assessments,
+        "runner_health": runner_health(s.settings, s.measurements),
         "measurements": s.measurements,
     });
     if let Some(requested_ms) = s.cache_flush_ms {
@@ -235,6 +284,7 @@ pub fn write_failed_summary(
         "recovery_criteria": settings.recovery,
         "outage_events": outage_events,
         "time_to_recovery_secs": null,
+        "runner_health": runner_health(settings, measurements),
         "measurements": measurements,
     });
     std::fs::write(path, serde_json::to_string_pretty(&summary)?)?;

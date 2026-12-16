@@ -581,3 +581,91 @@ fn outage_primary_targeting_preserves_the_workload_and_selects_the_lost_owner() 
         assert_eq!(ring.placement_for(&key).primary, 1);
     }
 }
+
+#[test]
+fn runner_lag_limits_scale_with_the_cache_timeout() {
+    let vm = RunnerLagLimits::for_cache_timeout(Duration::from_millis(10));
+    assert_eq!((vm.start_delay_p99_us, vm.tick_late_us), (1_000, 10_000));
+    let local = RunnerLagLimits::for_cache_timeout(Duration::from_millis(50));
+    assert_eq!((local.start_delay_p99_us, local.tick_late_us), (5_000, 50_000));
+}
+
+#[test]
+fn a_window_is_runner_limited_when_reads_start_late_or_the_scheduler_stalls() {
+    let limits = RunnerLagLimits::for_cache_timeout(Duration::from_millis(10));
+    let mut healthy = RunnerWindow {
+        start_delay_p99_us: Some(1_000),
+        tick_late_max_us: 10_000,
+        ..Default::default()
+    };
+    healthy.evaluate(limits);
+    assert!(!healthy.limited, "exactly at the limits is still healthy");
+
+    let mut late_starts = RunnerWindow {
+        start_delay_p99_us: Some(1_001),
+        ..Default::default()
+    };
+    late_starts.evaluate(limits);
+    assert!(late_starts.limited);
+
+    let mut stalled = RunnerWindow {
+        start_delay_p99_us: Some(50),
+        tick_late_max_us: 10_001,
+        ..Default::default()
+    };
+    stalled.evaluate(limits);
+    assert!(stalled.limited);
+
+    let mut idle = RunnerWindow::default();
+    idle.evaluate(limits);
+    assert!(!idle.limited, "a window with no reads is not runner-limited");
+}
+
+#[test]
+fn runner_delays_are_reported_once_per_window_and_then_reset() {
+    let stats = WorkloadStats::new(1);
+    for micros in [100, 200, 30_000] {
+        stats.record_start_delay(Duration::from_micros(micros));
+    }
+    stats.record_tick_late(Duration::from_micros(400));
+    stats.record_tick_late(Duration::from_micros(15_000));
+    stats.record_tick_late(Duration::from_micros(300));
+    stats.db_client_timeouts.fetch_add(2, Ordering::Relaxed);
+
+    let window = stats.snapshot_and_reset().runner;
+    assert!(window.start_delay_p99_us.unwrap() >= 29_000);
+    assert!(window.start_delay_max_us.unwrap() >= 29_000);
+    assert_eq!(window.tick_late_max_us, 15_000);
+    assert_eq!(window.db_client_timeouts, 2);
+    assert!(window.limited);
+
+    let next = stats.snapshot_and_reset().runner;
+    assert_eq!(next.start_delay_p99_us, None);
+    assert_eq!(next.tick_late_max_us, 0);
+    assert_eq!(next.db_client_timeouts, 0);
+    assert!(!next.limited);
+}
+
+#[test]
+fn intended_time_latency_includes_the_runners_own_delay() {
+    let stats = WorkloadStats::new(1);
+    let read = stats.begin_admitted_read(0);
+    // 2 ms of work that started 8 ms late.
+    read.finish_report_timed(
+        &ReadReport::new(RequestOutcome::Success),
+        Duration::from_millis(2),
+        Duration::from_millis(10),
+    );
+    let total = stats.snapshot_and_reset().total;
+    let measured = total.success_latency_p95_us.unwrap();
+    let intended = total.success_latency_intended_p95_us.unwrap();
+    assert!((1_990..=2_010).contains(&measured), "{measured}");
+    assert!((9_990..=10_010).contains(&intended), "{intended}");
+}
+
+#[test]
+fn resident_memory_is_read_from_proc_status() {
+    let status = "Name:\texp\nVmPeak:\t  900000 kB\nVmRSS:\t  412345 kB\nThreads:\t9\n";
+    assert_eq!(parse_vm_rss_bytes(status), Some(412_345 * 1024));
+    assert_eq!(parse_vm_rss_bytes("Name:\texp\n"), None);
+}

@@ -17,7 +17,12 @@ Per run it reports:
     database reads/s (mean and peak), DB errors, reads made during failover,
     backup hits, failed requests, and the lowest goodput as a share of baseline;
   during observation: database reads/s and failed requests in the first 30 s,
-    and the lowest goodput as a share of baseline.
+    and the lowest goodput as a share of baseline;
+  whether the load generator kept up (the run's runner_health check).
+
+Runs where the runner fell behind after warmup are INVALID: they are listed
+but left out of the per-strategy table. Runs recorded before the check existed
+are "unchecked" and also left out unless --include-unchecked is given.
 """
 
 import argparse
@@ -68,8 +73,20 @@ def run_metrics(path):
     if os.path.exists(dep_path):
         deployment = json.load(open(dep_path))
 
+    health = s.get("runner_health")
+    if health is None:
+        runner = "unchecked"
+    else:
+        runner = "valid" if health.get("valid") else "INVALID"
+    lag = (health or {}).get("worst_start_delay_p99_us")
+    rss = (health or {}).get("max_rss_bytes")
+
     return {
         "run": os.path.basename(path).replace("_summary.json", ""),
+        "runner": runner,
+        "runner_limited_windows": (health or {}).get("limited_windows_after_warmup"),
+        "runner_worst_lag_p99_ms": round(lag / 1000, 2) if lag is not None else None,
+        "runner_max_rss_mb": round(rss / 2**20) if rss is not None else None,
         "strategy": s.get("strategy"),
         "scenario": s.get("scenario"),
         "run_status": s.get("run_status"),
@@ -170,6 +187,8 @@ def main():
     parser.add_argument("--batch", help="a batch folder from run_batch_vm.sh (uses its manifest)")
     parser.add_argument("--scenario", help="keep only this scenario (e.g. node-outage)")
     parser.add_argument("--out", help="folder for runs.csv and strategies.csv")
+    parser.add_argument("--include-unchecked", action="store_true",
+                        help="count runs recorded before the runner check existed")
     args = parser.parse_args()
 
     files = find_summaries(args.paths, args.batch)
@@ -186,11 +205,23 @@ def main():
     if len(revisions) > 1:
         print(f"WARNING: runs come from different code revisions {revisions}\n")
 
-    per_strategy = strategy_rows(runs)
-    print(f"## Per strategy ({len(runs)} runs, scenario: {', '.join(scenarios)})\n")
+    usable = {"valid", "unchecked"} if args.include_unchecked else {"valid"}
+    counted = [r for r in runs if r["runner"] in usable]
+    left_out = [r for r in runs if r["runner"] not in usable]
+    if left_out:
+        print(f"WARNING: {len(left_out)} run(s) left out of the per-strategy table "
+              "(runner fell behind, or not checked):")
+        for r in left_out:
+            print(f"  {r['run']}: runner {r['runner']}")
+        print()
+    if not counted:
+        sys.exit("no runs with a valid runner check to summarize")
+
+    per_strategy = strategy_rows(counted)
+    print(f"## Per strategy ({len(counted)} runs, scenario: {', '.join(scenarios)})\n")
     print(markdown(per_strategy))
-    print("\nMeans ± sd use completed runs only; 'outcomes' counts every run.\n")
-    print("## Per run\n")
+    print("\nMeans ± sd use completed runs only; 'outcomes' counts every run in the table.\n")
+    print("## Per run (all, including left-out runs)\n")
     print(markdown(runs))
 
     if args.out:

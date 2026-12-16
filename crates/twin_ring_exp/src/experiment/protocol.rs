@@ -19,7 +19,9 @@ use super::recovery::{Baseline, RecoveryTracker};
 use super::scenario::Scenario;
 use super::settings::ExperimentSettings;
 use super::topology::{METRICS_NODES, NODES};
-use super::workload::{DbReader, ReadAccess, WorkloadStats, shared_ring, spawn_scheduler};
+use super::workload::{
+    DbReader, ReadAccess, RunnerLagLimits, WorkloadStats, shared_ring, spawn_scheduler,
+};
 use crate::measurements::{MeasurementRound, MetricsWriter, StatsPoller};
 use twin_ring_core::experiment_path::results_path_prefix;
 
@@ -287,7 +289,10 @@ async fn run_protocol(
         handles: Vec::new(),
         target_rps: target_rps.clone(),
     };
-    let workload = WorkloadStats::new(nodes.len());
+    let workload = WorkloadStats::with_lag_limits(
+        nodes.len(),
+        RunnerLagLimits::for_cache_timeout(Duration::from_millis(cfg.cache_timeout_ms)),
+    );
     let ring = shared_ring(
         twin_ring_core::DualRing::new(cfg.ring_members.clone())
             .expect("settings validated ring membership"),
@@ -522,6 +527,16 @@ async fn run_protocol(
             );
         }
         println!("   Recorded relapses: {}", tracker.relapse_times_ms.len());
+        let runner_health = super::output::runner_health(&cfg, &measurements);
+        if runner_health["valid"] == true {
+            println!("   Runner kept up in every window after warmup: run is valid");
+        } else {
+            println!(
+                "   ⚠ INVALID RUN: the runner fell behind in {} window(s) after warmup {}; rerun with more headroom",
+                runner_health["limited_windows_after_warmup"],
+                runner_health["limited_windows_by_phase"]
+            );
+        }
         write_summary(
             &sidecar_path,
             &Summary {

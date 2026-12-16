@@ -40,6 +40,7 @@ fn round(sequence: u64, phase: &str) -> MeasurementRound {
         slow_completed: 0,
         completed_latency_p95_us: Some(2000),
         success_latency_p95_us: Some(2000),
+        success_latency_intended_p95_us: Some(2000),
         l1_hits: 450,
         backup_hits: 0,
         backup_misses: 0,
@@ -97,6 +98,7 @@ fn round(sequence: u64, phase: &str) -> MeasurementRound {
             prior_phase_finished: 0,
             active_db_calls: 0,
             oldest_db_call_age_us: None,
+            runner: Default::default(),
             by_primary: vec![requests.clone(); 3],
             total: RequestWindow {
                 offered: 1500,
