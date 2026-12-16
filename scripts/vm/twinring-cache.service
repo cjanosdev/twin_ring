@@ -1,0 +1,23 @@
+# TwinRing cache node: VM deployment template.
+# install_cache_nodes.sh replaces @USER@ and @HOME@ and installs this as
+# /etc/systemd/system/twinring-cache.service on each cache VM.
+#
+# Deliberately NOT started at boot (no [Install] section) and never restarted
+# automatically: experiments start it, and a node-outage experiment kills it
+# with SIGKILL (like `docker kill`) and must find it still down.
+
+[Unit]
+Description=TwinRing cache node (experiment-controlled)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+# Per-node settings: strategy, node index, peers, ports. Editable without sudo.
+EnvironmentFile=@HOME@/twinring/cache.env
+ExecStart=@HOME@/twinring/bin/twin_ring_node --port ${NODE_PORT} --metrics-port ${METRICS_PORT} --ttl ${NODE_TTL_SECS} --max-entries ${NODE_MAX_ENTRIES} --hot-store-dir @HOME@/twinring/hot-store
+Restart=no
+# Thousands of client connections need many file descriptors. systemd's
+# default soft limit (1024) would refuse connections; Docker uses 1048576.
+LimitNOFILE=1048576
