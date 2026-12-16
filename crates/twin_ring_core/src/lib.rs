@@ -5,6 +5,7 @@ pub mod cache_leased;
 pub mod cache_lru;
 pub mod cache_ttl_tiered;
 pub mod experiment_path;
+mod lru_order;
 pub mod metrics;
 
 pub use cache_backend::CacheBackend;

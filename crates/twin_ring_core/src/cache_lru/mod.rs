@@ -1,6 +1,7 @@
 use crate::cache_backend::CacheBackend;
 use crate::metrics::CsvLogger;
-use std::collections::{HashMap, VecDeque};
+use crate::lru_order::LruOrder;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ struct Entry {
 /// Expired entries may remain stored until lookup or expiration cleanup.
 struct LruState {
     entries: HashMap<String, Entry>,
-    lru_order: VecDeque<String>,
+    lru_order: LruOrder,
     max_entries: usize,
 }
 
@@ -25,7 +26,7 @@ impl LruState {
     fn new(max_entries: usize) -> Self {
         LruState {
             entries: HashMap::with_capacity(max_entries + 1),
-            lru_order: VecDeque::with_capacity(max_entries + 1),
+            lru_order: LruOrder::with_capacity(max_entries + 1),
             max_entries,
         }
     }
@@ -39,18 +40,13 @@ impl LruState {
             Some(entry) if entry.expires_at <= now => {
                 // Expired — evict
                 self.entries.remove(key);
-                if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
-                    self.lru_order.remove(pos);
-                }
+                self.lru_order.remove(key);
                 None
             }
             Some(entry) => {
                 let value = entry.value.clone();
                 // Refresh LRU order: move to back (MRU)
-                if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
-                    self.lru_order.remove(pos);
-                }
-                self.lru_order.push_back(key.to_string());
+                self.lru_order.touch(key);
                 Some(value)
             }
         }
@@ -58,13 +54,7 @@ impl LruState {
 
     /// Insert or update a key. Evicts the LRU entry if over capacity.
     fn put(&mut self, key: String, entry: Entry) {
-        // If key already exists, remove its old position in the order deque
-        if self.entries.contains_key(&key) {
-            if let Some(pos) = self.lru_order.iter().position(|k| k == &key) {
-                self.lru_order.remove(pos);
-            }
-        }
-
+        // An existing key moves to the back (most recently used); a new key is added there.
         self.entries.insert(key.clone(), entry);
         self.lru_order.push_back(key);
 
@@ -80,9 +70,7 @@ impl LruState {
     fn remove(&mut self, key: &str) -> bool {
         let existed = self.entries.remove(key).is_some();
         if existed {
-            if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
-                self.lru_order.remove(pos);
-            }
+            self.lru_order.remove(key);
         }
         existed
     }
@@ -103,9 +91,7 @@ impl LruState {
             .collect();
         for key in &expired {
             self.entries.remove(key);
-            if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
-                self.lru_order.remove(pos);
-            }
+            self.lru_order.remove(key);
         }
         expired
     }

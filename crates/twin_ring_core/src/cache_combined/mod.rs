@@ -4,7 +4,7 @@
 /// metastability resistance than any single strategy alone?
 ///
 /// **State (one mutex, `CombinedInner`):**
-/// - L1 store: `HashMap` + `VecDeque` LRU with a per-entry `access_count`.
+/// - L1 store: `HashMap` + O(1) `LruOrder` with a per-entry `access_count`.
 /// - Fill leases: at most one in-flight backing-store fill per key (500ms lease).
 /// - L2 hot store: the latest replica snapshot received from each primary,
 ///   kept on disk (shared `DiskHotStore`), so it uses no L1 RAM.
@@ -26,7 +26,8 @@
 ///   key's backup node's `/replicate`. A receiver keeps only the newest snapshot
 ///   per sender; hot-store entries have no TTL and are replaced wholesale.
 use crate::cache_backend::CacheBackend;
-use std::collections::{HashMap, VecDeque};
+use crate::lru_order::LruOrder;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -45,7 +46,7 @@ use crate::cache_dual_ring::DiskHotStore;
 
 struct CombinedInner {
     entries: HashMap<String, CombinedEntry>,
-    lru_order: VecDeque<String>,
+    lru_order: LruOrder,
     max_entries: usize,
     default_ttl: Duration,
     leases: HashMap<String, ActiveLease>,
@@ -103,7 +104,7 @@ impl CombinedInner {
     fn with_hot_store(max_entries: usize, default_ttl: Duration, hot_store: DiskHotStore) -> Self {
         CombinedInner {
             entries: HashMap::with_capacity(max_entries + 1),
-            lru_order: VecDeque::with_capacity(max_entries + 1),
+            lru_order: LruOrder::with_capacity(max_entries + 1),
             max_entries,
             default_ttl,
             leases: HashMap::new(),
@@ -114,9 +115,7 @@ impl CombinedInner {
     }
 
     fn remove_from_order(&mut self, key: &str) {
-        if let Some(position) = self.lru_order.iter().position(|stored| stored == key) {
-            self.lru_order.remove(position);
-        }
+        self.lru_order.remove(key);
     }
 
     fn get_at(&mut self, key: &str, now: std::time::Instant) -> Option<String> {
@@ -134,8 +133,7 @@ impl CombinedInner {
             entry.expires_at = entry.filled_at + self.default_ttl * 4;
         }
         let value = entry.value.clone();
-        self.remove_from_order(key);
-        self.lru_order.push_back(key.to_owned());
+        self.lru_order.touch(key);
         Some(value)
     }
 

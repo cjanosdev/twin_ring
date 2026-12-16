@@ -165,10 +165,7 @@ fn cleanup_removes_only_expired_entries_and_preserves_survivor_order() {
         "counting live entries must not mutate storage"
     );
     assert_eq!(cache.evict_expired(now), vec!["expired".to_string()]);
-    assert_eq!(
-        cache.lru_order,
-        VecDeque::from(["a".to_string(), "b".to_string()])
-    );
+    assert_eq!(cache.lru_order.iter().collect::<Vec<_>>(), ["a", "b"]);
     assert!(cache.evict_expired(now).is_empty());
     assert_eq!(cache.evict_expired(later).len(), 2);
     assert_consistent(&cache);

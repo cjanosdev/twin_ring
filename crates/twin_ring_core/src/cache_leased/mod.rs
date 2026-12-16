@@ -11,7 +11,8 @@
 /// while other clients wait briefly and ask again instead of querying the
 /// database. Leases expire so a failed filler cannot hold a key forever.
 use crate::cache_backend::CacheBackend;
-use std::collections::{HashMap, VecDeque};
+use crate::lru_order::LruOrder;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -138,7 +139,7 @@ struct Entry {
 
 struct LeasedInner {
     map: HashMap<String, Entry>,
-    order: VecDeque<String>,
+    order: LruOrder,
     max_entries: usize,
     default_ttl: Duration,
 }
@@ -147,7 +148,7 @@ impl LeasedInner {
     fn new(max_entries: usize, default_ttl: Duration) -> Self {
         LeasedInner {
             map: HashMap::with_capacity(max_entries + 1),
-            order: VecDeque::with_capacity(max_entries + 1),
+            order: LruOrder::with_capacity(max_entries + 1),
             max_entries,
             default_ttl,
         }
@@ -170,17 +171,12 @@ impl LeasedInner {
             None => None,
             Some(e) if e.expires_at <= now => {
                 self.map.remove(key);
-                if let Some(pos) = self.order.iter().position(|k| k == key) {
-                    self.order.remove(pos);
-                }
+                self.order.remove(key);
                 None
             }
             Some(e) => {
                 let val = e.value.clone();
-                if let Some(pos) = self.order.iter().position(|k| k == key) {
-                    self.order.remove(pos);
-                }
-                self.order.push_back(key.to_string());
+                self.order.touch(key);
                 Some(val)
             }
         }
@@ -191,11 +187,6 @@ impl LeasedInner {
     }
 
     fn put_at(&mut self, key: String, value: String, now: Instant) {
-        if self.map.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-        }
         self.map.insert(
             key.clone(),
             Entry {
@@ -213,9 +204,7 @@ impl LeasedInner {
 
     fn delete(&mut self, key: &str) -> bool {
         if self.map.remove(key).is_some() {
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
+            self.order.remove(key);
             true
         } else {
             false
@@ -237,9 +226,7 @@ impl LeasedInner {
             .collect();
         for key in &expired {
             self.map.remove(key);
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
+            self.order.remove(key);
         }
     }
 }

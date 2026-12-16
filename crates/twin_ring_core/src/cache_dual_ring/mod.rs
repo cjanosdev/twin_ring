@@ -25,7 +25,8 @@
 /// - TODO: bloom filter per replication batch for client-side absence hints
 use crate::cache_backend::CacheBackend;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::lru_order::LruOrder;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,7 +50,7 @@ struct MainEntry {
 struct DualRingInner {
     // L1: main LRU+TTL cache
     main_map: HashMap<String, MainEntry>,
-    main_order: VecDeque<String>, // front=LRU, back=MRU
+    main_order: LruOrder, // front=LRU, back=MRU
     max_entries: usize,
     default_ttl: Duration,
 
@@ -125,7 +126,7 @@ impl DualRingInner {
     fn with_hot_store(max_entries: usize, default_ttl: Duration, hot_store: DiskHotStore) -> Self {
         DualRingInner {
             main_map: HashMap::with_capacity(max_entries + 1),
-            main_order: VecDeque::with_capacity(max_entries + 1),
+            main_order: LruOrder::with_capacity(max_entries + 1),
             max_entries,
             default_ttl,
             hot_store,
@@ -149,18 +150,13 @@ impl DualRingInner {
             None => None,
             Some(entry) if entry.expires_at <= now => {
                 self.main_map.remove(key);
-                if let Some(pos) = self.main_order.iter().position(|k| k == key) {
-                    self.main_order.remove(pos);
-                }
+                self.main_order.remove(key);
                 None
             }
             Some(entry) => {
                 entry.access_count += 1;
                 let value = entry.value.clone();
-                if let Some(pos) = self.main_order.iter().position(|k| k == key) {
-                    self.main_order.remove(pos);
-                }
-                self.main_order.push_back(key.to_string());
+                self.main_order.touch(key);
                 Some(value)
             }
         }
@@ -176,11 +172,6 @@ impl DualRingInner {
     /// A new fill starts with zero observed cache hits. Replacing a value also
     /// resets that count because it is a new version of the cached object.
     fn put_at(&mut self, key: String, value: String, now: Instant) {
-        if self.main_map.contains_key(&key) {
-            if let Some(pos) = self.main_order.iter().position(|k| k == &key) {
-                self.main_order.remove(pos);
-            }
-        }
         self.main_map.insert(
             key.clone(),
             MainEntry {
@@ -201,9 +192,7 @@ impl DualRingInner {
     fn delete(&mut self, key: &str) -> bool {
         let existed = self.main_map.remove(key).is_some();
         if existed {
-            if let Some(pos) = self.main_order.iter().position(|k| k == key) {
-                self.main_order.remove(pos);
-            }
+            self.main_order.remove(key);
         }
         existed
     }
@@ -226,9 +215,7 @@ impl DualRingInner {
             .collect();
         for key in &expired {
             self.main_map.remove(key);
-            if let Some(pos) = self.main_order.iter().position(|k| k == key) {
-                self.main_order.remove(pos);
-            }
+            self.main_order.remove(key);
         }
     }
 

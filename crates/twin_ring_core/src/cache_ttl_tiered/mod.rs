@@ -6,7 +6,8 @@
 //! that this policy improves recovery. All classes share one eviction order.
 
 use crate::cache_backend::CacheBackend;
-use std::collections::{HashMap, VecDeque};
+use crate::lru_order::LruOrder;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,7 @@ impl TieredEntry {
 /// toward capacity until lookup, eviction, deletion, or cleanup removes them.
 struct TtlTieredState {
     entries: HashMap<String, TieredEntry>,
-    lru_order: VecDeque<String>,
+    lru_order: LruOrder,
     max_entries: usize,
     base_ttl: Duration,
 }
@@ -56,7 +57,7 @@ impl TtlTieredState {
     fn new(max_entries: usize, base_ttl: Duration) -> Self {
         Self {
             entries: HashMap::with_capacity(max_entries),
-            lru_order: VecDeque::with_capacity(max_entries),
+            lru_order: LruOrder::with_capacity(max_entries),
             max_entries,
             base_ttl,
         }
@@ -74,8 +75,7 @@ impl TtlTieredState {
         let entry = self.entries.get_mut(key).unwrap();
         entry.record_hit(self.base_ttl);
         let value = entry.value.clone();
-        self.remove_from_order(key);
-        self.lru_order.push_back(key.to_owned());
+        self.lru_order.touch(key);
         Some(value)
     }
 
@@ -98,9 +98,7 @@ impl TtlTieredState {
     }
 
     fn remove_from_order(&mut self, key: &str) {
-        if let Some(position) = self.lru_order.iter().position(|candidate| candidate == key) {
-            self.lru_order.remove(position);
-        }
+        self.lru_order.remove(key);
     }
 
     fn delete(&mut self, key: &str) -> bool {
