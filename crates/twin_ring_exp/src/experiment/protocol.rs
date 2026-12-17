@@ -462,12 +462,17 @@ async fn run_protocol(
                 &workload,
             );
             outage.stop().await?;
+            let targeting = if cfg.outage_primary_fraction == 0.0 {
+                "natural key mix".to_string()
+            } else {
+                format!(
+                    "{:.0}% forced onto its primary keys",
+                    cfg.outage_primary_fraction * 100.0
+                )
+            };
             println!(
-                "\n[{strategy}] NODE OUTAGE {}s — node {} stopped; {:.0}% of {} offered requests/s target its primary keys",
-                cfg.outage_secs,
-                cfg.outage_node,
-                cfg.outage_primary_fraction * 100.0,
-                cfg.overload_rps
+                "\n[{strategy}] NODE OUTAGE {}s — node {} stopped; {} offered requests/s, {targeting}",
+                cfg.outage_secs, cfg.outage_node, cfg.overload_rps
             );
             PhaseRun::begin(
                 PhasePlan {

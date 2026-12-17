@@ -255,15 +255,13 @@ fn scenarios_are_explicit_and_outage_settings_are_validated() {
     assert_eq!(cfg.outage_node, 3);
     assert_eq!(cfg.outage_secs, 45);
     assert_eq!(cfg.outage_primary_fraction, 1.0);
-    assert_eq!(
-        settings(&[
-            ("TR_SCENARIO", "node-outage"),
-            ("TR_OUTAGE_PRIMARY_FRACTION", "0")
-        ])
-        .unwrap_err()
-        .to_string(),
-        "TR_OUTAGE_PRIMARY_FRACTION must be positive for node-outage"
-    );
+    // 0 means natural traffic: the outage changes nothing about which keys are read.
+    let natural = settings(&[
+        ("TR_SCENARIO", "node-outage"),
+        ("TR_OUTAGE_PRIMARY_FRACTION", "0"),
+    ])
+    .unwrap();
+    assert_eq!(natural.outage_primary_fraction, 0.0);
     let shifted = settings(&[
         ("TR_SCENARIO", "node-outage"),
         ("TR_FAULT_KEY_OFFSET", "50000"),

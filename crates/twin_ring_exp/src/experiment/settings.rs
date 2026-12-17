@@ -280,12 +280,8 @@ impl ExperimentSettings {
                 && (0.0..=1.0).contains(&self.outage_primary_fraction),
             "TR_OUTAGE_PRIMARY_FRACTION must be a finite fraction between 0 and 1"
         );
-        if self.scenario == Scenario::NodeOutage {
-            ensure!(
-                self.outage_primary_fraction > 0.0,
-                "TR_OUTAGE_PRIMARY_FRACTION must be positive for node-outage"
-            );
-        }
+        // 0 keeps the natural key mix during an outage: the stopped node loses
+        // exactly the requests it would normally serve.
         for (name, value) in [
             (
                 "TR_RECOVERY_MIN_GOODPUT_RATIO",
