@@ -4,9 +4,10 @@
 //! only the client reads the database. Rates use measured elapsed time.
 
 use crate::experiment::topology::CONTROL_API;
-use crate::experiment::workload::{ClientSample, RequestWindow, WorkloadStats};
+use crate::experiment::workload::{ClientSample, RequestWindow, SELECT_VALUE, WorkloadStats};
 use anyhow::Result;
 use reqwest::Client;
+use scylla::prepared_statement::PreparedStatement;
 use scylla::{Session, SessionBuilder};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -409,11 +410,18 @@ impl StatsPoller {
         let mut sequence = 0;
         // This connection bypasses cache nodes. One read per polling interval
         // is negligible load and measures Cassandra even during node collapse.
-        let sentinel_session = SessionBuilder::new()
+        // Prepared once, like the client's reads, so the probe takes the same path.
+        let sentinel_session = match SessionBuilder::new()
             .known_node(&self.cassandra_endpoint)
             .build()
             .await
-            .ok();
+        {
+            Ok(session) => match session.prepare(SELECT_VALUE).await {
+                Ok(select) => Some((session, select)),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
         loop {
             sleep(interval).await;
             let phase = phase_rx.borrow().clone();
@@ -526,8 +534,10 @@ struct CassandraPressureResponse {
     limit_bytes: u64,
 }
 
-async fn cassandra_sentinel_probe(session: Option<&Session>) -> CassandraSentinelProbe {
-    let Some(session) = session else {
+async fn cassandra_sentinel_probe(
+    session: Option<&(Session, PreparedStatement)>,
+) -> CassandraSentinelProbe {
+    let Some((session, select)) = session else {
         return CassandraSentinelProbe {
             available: false,
             success: false,
@@ -537,7 +547,7 @@ async fn cassandra_sentinel_probe(session: Option<&Session>) -> CassandraSentine
     let started = Instant::now();
     let result = tokio::time::timeout(
         Duration::from_millis(120),
-        session.query("SELECT value FROM kvstore.kv WHERE key = ?", ("key0",)),
+        session.execute(select, ("key0",)),
     )
     .await;
     CassandraSentinelProbe {

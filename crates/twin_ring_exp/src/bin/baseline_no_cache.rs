@@ -7,7 +7,9 @@ use anyhow::{Result, ensure};
 use clap::Parser;
 use hdrhistogram::Histogram;
 use scylla::execution_profile::ExecutionProfile;
+use scylla::prepared_statement::PreparedStatement;
 use scylla::{Session, SessionBuilder};
+use twin_ring_exp::experiment::workload::SELECT_VALUE;
 use serde::Serialize;
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -162,7 +164,7 @@ impl ArrivalPacer {
 }
 
 async fn run_rate(
-    sessions: Vec<Arc<Session>>,
+    sessions: Vec<Arc<(Session, PreparedStatement)>>,
     rate: usize,
     duration: Duration,
     max_in_flight: usize,
@@ -199,10 +201,8 @@ async fn run_rate(
             let stats = stats.clone();
             reads.spawn(async move {
                 let began = Instant::now();
-                let success = session
-                    .query("SELECT value FROM kvstore.kv WHERE key = ?", (key,))
-                    .await
-                    .is_ok();
+                let (session, select) = &*session;
+                let success = session.execute(select, (key,)).await.is_ok();
                 stats.record(began.elapsed(), success);
                 drop(permit);
             });
@@ -246,13 +246,14 @@ async fn main() -> Result<()> {
     println!("Connecting directly to Cassandra at {endpoint}…");
     let mut sessions = Vec::with_capacity(args.sessions);
     for _ in 0..args.sessions {
-        sessions.push(Arc::new(
-            SessionBuilder::new()
-                .known_node(&endpoint)
-                .default_execution_profile_handle(profile.clone().into_handle())
-                .build()
-                .await?,
-        ));
+        let session = SessionBuilder::new()
+            .known_node(&endpoint)
+            .default_execution_profile_handle(profile.clone().into_handle())
+            .build()
+            .await?;
+        // Prepared once per session, the same read path as the experiment client.
+        let select = session.prepare(SELECT_VALUE).await?;
+        sessions.push(Arc::new((session, select)));
     }
 
     let csv_path = results_path("cassandra_capacity")?;

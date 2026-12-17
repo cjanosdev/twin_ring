@@ -12,6 +12,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Zipf};
 use reqwest::Client;
 use scylla::execution_profile::ExecutionProfile;
+use scylla::prepared_statement::PreparedStatement;
 use scylla::transport::errors::QueryError;
 use scylla::{Session, SessionBuilder};
 use serde::Serialize;
@@ -338,9 +339,14 @@ fn failed_outcome(value: &DbRead) -> RequestOutcome {
     }
 }
 
+/// The client's Cassandra read statement. Prepared once per session, as a
+/// real application does: `Session::query` with a bound value would send a
+/// PREPARE before every EXECUTE, doubling Cassandra's requests per read.
+pub const SELECT_VALUE: &str = "SELECT value FROM kvstore.kv WHERE key = ?";
+
 /// The client's Cassandra connections. Requests rotate across sessions.
 pub struct DbReader {
-    sessions: Vec<Session>,
+    sessions: Vec<(Session, PreparedStatement)>,
     next: AtomicUsize,
 }
 
@@ -357,13 +363,13 @@ impl DbReader {
             .build();
         let mut connected = Vec::with_capacity(sessions);
         for _ in 0..sessions {
-            connected.push(
-                SessionBuilder::new()
-                    .known_node(endpoint)
-                    .default_execution_profile_handle(profile.clone().into_handle())
-                    .build()
-                    .await?,
-            );
+            let session = SessionBuilder::new()
+                .known_node(endpoint)
+                .default_execution_profile_handle(profile.clone().into_handle())
+                .build()
+                .await?;
+            let select = session.prepare(SELECT_VALUE).await?;
+            connected.push((session, select));
         }
         Ok(Self {
             sessions: connected,
@@ -374,12 +380,9 @@ impl DbReader {
     /// Read one key. The flag is true when the driver gave up waiting
     /// (client-side timeout): Cassandra may still be working on that query.
     async fn read(&self, key: &str) -> (DbRead, bool) {
-        let session =
+        let (session, select) =
             &self.sessions[self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len()];
-        match session
-            .query("SELECT value FROM kvstore.kv WHERE key = ?", (key,))
-            .await
-        {
+        match session.execute(select, (key,)).await {
             Err(QueryError::RequestTimeout(_)) => (DbRead::Error, true),
             Err(_) => (DbRead::Error, false),
             Ok(rows) => match rows.maybe_first_row_typed::<(String,)>() {
