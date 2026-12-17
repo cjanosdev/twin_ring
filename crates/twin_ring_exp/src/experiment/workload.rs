@@ -144,7 +144,8 @@ pub(super) enum DbReason {
 pub(super) struct DbAttempt {
     pub reason: DbReason,
     pub found: Option<bool>,
-    pub latency: Duration,
+    /// `None` when the read was never sent to the database.
+    pub latency: Option<Duration>,
 }
 
 /// Everything measured about one logical read.
@@ -183,7 +184,10 @@ impl ReadReport {
 pub(super) trait ReadPath {
     async fn get_l1(&self) -> Result<L1Reply, RequestFailure>;
     async fn get_backup(&self) -> Result<BackupReply, RequestFailure>;
-    async fn read_db(&self) -> (DbRead, Duration);
+    /// The read's result, and how long it took at the database: `None`
+    /// when it was never sent (the outstanding-request limit was full), so
+    /// it does not count as database latency.
+    async fn read_db(&self) -> (DbRead, Option<Duration>);
     async fn fill(&self, value: String, token: Option<u64>) -> FillResult;
     async fn abandon(&self, token: u64);
 }
@@ -320,7 +324,7 @@ async fn failover<P: ReadPath>(path: &P, policy: ReadPolicy, mut report: ReadRep
     report
 }
 
-fn db_attempt(reason: DbReason, value: &DbRead, latency: Duration) -> DbAttempt {
+fn db_attempt(reason: DbReason, value: &DbRead, latency: Option<Duration>) -> DbAttempt {
     DbAttempt {
         reason,
         found: match value {
@@ -630,7 +634,7 @@ impl ReadPath for HttpReadPath<'_> {
         })
     }
 
-    async fn read_db(&self) -> (DbRead, Duration) {
+    async fn read_db(&self) -> (DbRead, Option<Duration>) {
         let _active = self.stats.begin_db_call();
         let started = tokio::time::Instant::now();
         let (value, failure) = self.db.read(self.key).await;
@@ -642,7 +646,8 @@ impl ReadPath for HttpReadPath<'_> {
         self.stats
             .db_outstanding_max
             .fetch_max(self.db.outstanding(), Ordering::Relaxed);
-        (value, started.elapsed())
+        let sent = failure != DbFailure::Busy;
+        (value, sent.then(|| started.elapsed()))
     }
 
     async fn fill(&self, value: String, token: Option<u64>) -> FillResult {
@@ -1351,13 +1356,17 @@ impl WorkloadStats {
                 Some(false) => counters.db_not_found += 1,
                 None => counters.db_errors += 1,
             }
-            let db_micros = u64::try_from(db.latency.as_micros())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            counters
-                .db_latency
-                .record(db_micros)
-                .expect("auto-resizing latency histogram");
+            // A read that was never sent (busy) is a failed read, but it
+            // says nothing about how fast the database answers.
+            if let Some(latency) = db.latency {
+                let db_micros = u64::try_from(latency.as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                counters
+                    .db_latency
+                    .record(db_micros)
+                    .expect("auto-resizing latency histogram");
+            }
         }
     }
 

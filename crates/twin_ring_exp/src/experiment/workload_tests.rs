@@ -205,6 +205,8 @@ struct FakePath {
     l1: Mutex<std::collections::VecDeque<Result<L1Reply, RequestFailure>>>,
     backup: Result<BackupReply, RequestFailure>,
     db: DbRead,
+    /// False: the database read is reported as never sent (busy).
+    db_sent: bool,
     calls: Mutex<Vec<String>>,
 }
 
@@ -214,6 +216,7 @@ impl FakePath {
             l1: Mutex::new(l1.into()),
             backup: Ok(BackupReply::Miss),
             db: DbRead::Found("value".into()),
+            db_sent: true,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -225,6 +228,12 @@ impl FakePath {
 
     fn with_db(mut self, db: DbRead) -> Self {
         self.db = db;
+        self
+    }
+
+    fn with_unsent_db(mut self) -> Self {
+        self.db = DbRead::Error;
+        self.db_sent = false;
         self
     }
 
@@ -252,9 +261,9 @@ impl ReadPath for FakePath {
         self.backup
     }
 
-    async fn read_db(&self) -> (DbRead, Duration) {
+    async fn read_db(&self) -> (DbRead, Option<Duration>) {
         self.call("db");
-        (self.db.clone(), Duration::from_millis(3))
+        (self.db.clone(), self.db_sent.then(|| Duration::from_millis(3)))
     }
 
     async fn fill(&self, value: String, token: Option<u64>) -> FillResult {
@@ -741,4 +750,23 @@ async fn an_abandoned_request_keeps_its_slot_until_it_finishes() {
     );
     tokio::task::yield_now().await;
     assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn a_read_never_sent_to_the_database_fails_but_adds_no_db_latency() {
+    let stats = WorkloadStats::new(1);
+    for path in [
+        FakePath::new(vec![Ok(L1Reply::Miss(None))]).with_db(DbRead::Error),
+        FakePath::new(vec![Ok(L1Reply::Miss(None))]).with_unsent_db(),
+        FakePath::new(vec![Ok(L1Reply::Miss(None))]).with_unsent_db(),
+    ] {
+        let report = read(&path, false).await;
+        stats.record_report(0, &report, Duration::from_millis(5));
+    }
+    let node = &stats.snapshot_and_reset().by_primary[0];
+    // All three are failed database reads...
+    assert_eq!((node.db_after_l1_miss, node.db_errors), (3, 3));
+    // ...but only the one that reached the database has a latency: 3 ms.
+    assert_eq!(node.db_p50_us.map(|us| us / 1000), Some(3));
+    assert_eq!(node.db_p99_us.map(|us| us / 1000), Some(3));
 }
