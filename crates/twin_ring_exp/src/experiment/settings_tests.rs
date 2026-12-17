@@ -279,3 +279,13 @@ fn outage_waits_for_the_elevated_rate_ramp_to_finish() {
     assert!(settings(&[("TR_SCENARIO", "node-outage"), ("TR_OVERLOAD_SECS", "39")]).is_err());
     assert!(settings(&[("TR_SCENARIO", "node-outage"), ("TR_OVERLOAD_SECS", "40")]).is_ok());
 }
+
+#[test]
+fn the_http_client_is_shared_unless_per_node_is_requested() {
+    assert_eq!(settings(&[]).unwrap().http_client, HttpClientMode::Shared);
+    assert_eq!(
+        settings(&[("TR_HTTP_CLIENT", "per-node")]).unwrap().http_client,
+        HttpClientMode::PerNode
+    );
+    assert!(settings(&[("TR_HTTP_CLIENT", "pooled")]).is_err());
+}

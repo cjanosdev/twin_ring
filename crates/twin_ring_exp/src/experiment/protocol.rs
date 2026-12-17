@@ -17,7 +17,7 @@ use super::output::{
 };
 use super::recovery::{Baseline, RecoveryTracker};
 use super::scenario::Scenario;
-use super::settings::ExperimentSettings;
+use super::settings::{ExperimentSettings, HttpClientMode};
 use super::topology::{METRICS_NODES, NODES};
 use super::workload::{
     DbReader, ReadAccess, RunnerLagLimits, WorkloadStats, shared_ring, spawn_scheduler,
@@ -225,20 +225,27 @@ async fn run_protocol(
 ) -> Result<()> {
     let [warmup, regular, overload, observe] = phase_plans(&cfg);
     let nodes: Vec<String> = NODES.iter().map(|s| s.to_string()).collect();
-    let client = Arc::new(
-        // No idle-connection cap: a cap closes every connection above it after
-        // a burst, and each closed connection holds a local port for 30s on
-        // macOS. Under overload that exhausted the host's ~16k ports and cut
-        // the runner off from every node, the control API and Cassandra.
-        Client::builder()
-            .timeout(Duration::from_millis(cfg.request_timeout_ms))
-            // Opening a connection gets half the cache deadline (5 ms on the
-            // VMs, 25 ms locally). On a LAN a healthy node connects in well
-            // under 1 ms, so a connect timeout means the node is unreachable,
-            // and the read fails over like a refused connection.
-            .connect_timeout(Duration::from_millis((cfg.cache_timeout_ms / 2).max(1)))
-            .build()?,
-    );
+    let cache_client = || -> Result<Arc<Client>> {
+        Ok(Arc::new(
+            // No idle-connection cap: a cap closes every connection above it after
+            // a burst, and each closed connection holds a local port for 30s on
+            // macOS. Under overload that exhausted the host's ~16k ports and cut
+            // the runner off from every node, the control API and Cassandra.
+            Client::builder()
+                .timeout(Duration::from_millis(cfg.request_timeout_ms))
+                // Opening a connection gets half the cache deadline (5 ms on the
+                // VMs, 25 ms locally). On a LAN a healthy node connects in well
+                // under 1 ms, so a connect timeout means the node is unreachable,
+                // and the read fails over like a refused connection.
+                .connect_timeout(Duration::from_millis((cfg.cache_timeout_ms / 2).max(1)))
+                .build()?,
+        ))
+    };
+    // Indexed by node. Shared mode repeats the same client for every node.
+    let clients: Vec<Arc<Client>> = match cfg.http_client {
+        HttpClientMode::Shared => vec![cache_client()?; nodes.len()],
+        HttpClientMode::PerNode => (0..nodes.len()).map(|_| cache_client()).collect::<Result<_>>()?,
+    };
     let preflight_client = Client::builder().timeout(Duration::from_secs(10)).build()?;
     cluster::verify_node_strategies(&nodes, strategy, &preflight_client).await?;
     // Look-aside: the client, not the cache nodes, reads Cassandra on a miss.
@@ -311,7 +318,7 @@ async fn run_protocol(
         .handles
         .push(tokio::spawn(poller.run(phase_rx, window_tx)));
     tasks.handles.push(spawn_scheduler(
-        client.clone(),
+        clients,
         nodes.clone(),
         ring.clone(),
         target_rps.clone(),

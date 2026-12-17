@@ -56,6 +56,7 @@ fn round(sequence: u64, phase: &str) -> MeasurementRound {
         fills_installed: 50,
         fills_rejected: 0,
         fills_failed: 0,
+        ..Default::default()
     };
     let nodes = NODES
         .iter()

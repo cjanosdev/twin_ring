@@ -669,3 +669,31 @@ fn resident_memory_is_read_from_proc_status() {
     assert_eq!(parse_vm_rss_bytes(status), Some(412_345 * 1024));
     assert_eq!(parse_vm_rss_bytes("Name:\texp\n"), None);
 }
+
+#[test]
+fn l1_attempts_are_counted_per_node_by_how_they_ended() {
+    let stats = WorkloadStats::new(3);
+    stats.record_l1_attempt(1, L1Attempt::Answered, Duration::from_micros(400));
+    stats.record_l1_attempt(
+        1,
+        L1Attempt::Failed(RequestFailure::Connection),
+        Duration::from_millis(5),
+    );
+    stats.record_l1_attempt(
+        1,
+        L1Attempt::Failed(RequestFailure::Connection),
+        Duration::from_millis(400),
+    );
+    stats.record_l1_attempt(1, L1Attempt::Failed(RequestFailure::Timeout), Duration::from_millis(10));
+    stats.record_l1_attempt(0, L1Attempt::Failed(RequestFailure::Other), Duration::from_millis(1));
+
+    let sample = stats.snapshot_and_reset();
+    let node = &sample.by_primary[1];
+    assert_eq!(node.l1_attempts, 4);
+    assert_eq!((node.l1_connect_errors, node.l1_timeouts, node.l1_other_errors), (2, 1, 0));
+    assert!((395..=405).contains(&node.l1_answered_p99_us.unwrap()));
+    // A connect error that took 400 ms waited inside the runner, not on the network.
+    assert!(node.l1_connect_error_p99_us.unwrap() >= 399_000);
+    assert_eq!(sample.by_primary[0].l1_other_errors, 1);
+    assert_eq!(sample.total.l1_attempts, 5);
+}

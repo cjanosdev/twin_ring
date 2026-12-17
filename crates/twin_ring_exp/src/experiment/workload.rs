@@ -393,7 +393,12 @@ impl DbReader {
 
 /// The production read path: cache nodes over HTTP, Cassandra through `DbReader`.
 struct HttpReadPath<'a> {
+    /// Client for the key's L1 node (lookup, fill, abandon).
     client: &'a Client,
+    /// Client for the key's backup node.
+    backup_client: &'a Client,
+    /// The key's L1 node, for per-node L1 attempt counters.
+    primary: usize,
     /// Deadline for every request to a cache node (lookup, backup, fill,
     /// abandon). Short by design: the database is the fallback.
     cache_timeout: Duration,
@@ -406,13 +411,26 @@ struct HttpReadPath<'a> {
 
 impl ReadPath for HttpReadPath<'_> {
     async fn get_l1(&self) -> Result<L1Reply, RequestFailure> {
-        let response = self
+        let attempt = Instant::now();
+        let sent = self
             .client
             .get(format!("{}/get/{}", self.l1, self.key))
             .timeout(self.cache_timeout)
             .send()
-            .await
-            .map_err(|error| classify_request_error(&error))?;
+            .await;
+        let response = match sent {
+            Ok(response) => {
+                self.stats
+                    .record_l1_attempt(self.primary, L1Attempt::Answered, attempt.elapsed());
+                response
+            }
+            Err(error) => {
+                let failure = classify_request_error(&error);
+                self.stats
+                    .record_l1_attempt(self.primary, L1Attempt::Failed(failure), attempt.elapsed());
+                return Err(failure);
+            }
+        };
         let status = response.status().as_u16();
         let token = response
             .headers()
@@ -430,7 +448,7 @@ impl ReadPath for HttpReadPath<'_> {
 
     async fn get_backup(&self) -> Result<BackupReply, RequestFailure> {
         let response = self
-            .client
+            .backup_client
             .get(format!("{}/backup/{}", self.backup, self.key))
             .timeout(self.cache_timeout)
             .send()
@@ -534,6 +552,21 @@ struct RequestCounters {
     fills_installed: u64,
     fills_rejected: u64,
     fills_failed: u64,
+    // Every L1 lookup attempt, by how its HTTP request ended.
+    l1_attempts: u64,
+    l1_connect_errors: u64,
+    l1_timeouts: u64,
+    l1_other_errors: u64,
+    /// Time from sending an L1 lookup to its answer or failure.
+    l1_answered_latency: Histogram<u64>,
+    l1_connect_error_latency: Histogram<u64>,
+}
+
+/// How one L1 lookup's HTTP request ended.
+#[derive(Debug, Clone, Copy)]
+enum L1Attempt {
+    Answered,
+    Failed(RequestFailure),
 }
 
 impl Default for RequestCounters {
@@ -566,6 +599,12 @@ impl Default for RequestCounters {
             fills_installed: 0,
             fills_rejected: 0,
             fills_failed: 0,
+            l1_attempts: 0,
+            l1_connect_errors: 0,
+            l1_timeouts: 0,
+            l1_other_errors: 0,
+            l1_answered_latency: Histogram::new(3).expect("valid histogram precision"),
+            l1_connect_error_latency: Histogram::new(3).expect("valid histogram precision"),
         }
     }
 }
@@ -617,6 +656,23 @@ pub struct RequestWindow {
     pub fills_installed: u64,
     pub fills_rejected: u64,
     pub fills_failed: u64,
+    /// L1 lookup HTTP requests sent, and how they ended. A lookup to a stopped
+    /// node should end as a connect error after about the connect timeout
+    /// (5 ms on the VMs); much longer means it waited inside the runner first.
+    #[serde(default)]
+    pub l1_attempts: u64,
+    #[serde(default)]
+    pub l1_connect_errors: u64,
+    #[serde(default)]
+    pub l1_timeouts: u64,
+    #[serde(default)]
+    pub l1_other_errors: u64,
+    #[serde(default)]
+    pub l1_answered_p99_us: Option<u64>,
+    #[serde(default)]
+    pub l1_connect_error_p50_us: Option<u64>,
+    #[serde(default)]
+    pub l1_connect_error_p99_us: Option<u64>,
 }
 
 impl RequestWindow {
@@ -682,6 +738,13 @@ impl RequestCounters {
             fills_installed: self.fills_installed,
             fills_rejected: self.fills_rejected,
             fills_failed: self.fills_failed,
+            l1_attempts: self.l1_attempts,
+            l1_connect_errors: self.l1_connect_errors,
+            l1_timeouts: self.l1_timeouts,
+            l1_other_errors: self.l1_other_errors,
+            l1_answered_p99_us: quantile(&self.l1_answered_latency, 0.99),
+            l1_connect_error_p50_us: quantile(&self.l1_connect_error_latency, 0.50),
+            l1_connect_error_p99_us: quantile(&self.l1_connect_error_latency, 0.99),
         }
     }
 
@@ -710,6 +773,10 @@ impl RequestCounters {
         self.fills_installed += other.fills_installed;
         self.fills_rejected += other.fills_rejected;
         self.fills_failed += other.fills_failed;
+        self.l1_attempts += other.l1_attempts;
+        self.l1_connect_errors += other.l1_connect_errors;
+        self.l1_timeouts += other.l1_timeouts;
+        self.l1_other_errors += other.l1_other_errors;
         for (mine, theirs) in [
             (&mut self.completed_latency, other.completed_latency),
             (&mut self.success_latency, other.success_latency),
@@ -718,6 +785,11 @@ impl RequestCounters {
                 other.success_latency_intended,
             ),
             (&mut self.db_latency, other.db_latency),
+            (&mut self.l1_answered_latency, other.l1_answered_latency),
+            (
+                &mut self.l1_connect_error_latency,
+                other.l1_connect_error_latency,
+            ),
         ] {
             mine.add(theirs).expect("matching histogram precision");
         }
@@ -1104,6 +1176,33 @@ impl WorkloadStats {
         }
     }
 
+    /// Record how one L1 lookup's HTTP request ended, and how long it took.
+    fn record_l1_attempt(&self, primary: usize, attempt: L1Attempt, elapsed: Duration) {
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX).max(1);
+        let mut counters = self.nodes[primary].lock().unwrap();
+        counters.l1_attempts += 1;
+        let histogram = match attempt {
+            L1Attempt::Answered => Some(&mut counters.l1_answered_latency),
+            L1Attempt::Failed(RequestFailure::Connection) => {
+                counters.l1_connect_errors += 1;
+                Some(&mut counters.l1_connect_error_latency)
+            }
+            L1Attempt::Failed(RequestFailure::Timeout) => {
+                counters.l1_timeouts += 1;
+                None
+            }
+            L1Attempt::Failed(RequestFailure::Other) => {
+                counters.l1_other_errors += 1;
+                None
+            }
+        };
+        if let Some(histogram) = histogram {
+            histogram
+                .record(micros)
+                .expect("auto-resizing latency histogram");
+        }
+    }
+
     /// Record the write-back of a database value to the key's L1 node.
     fn record_fill(&self, primary: usize, result: FillResult) {
         let mut counters = self.nodes[primary].lock().unwrap();
@@ -1375,7 +1474,8 @@ pub struct ReadAccess {
 
 /// Spawn the fixed-rate scheduler. Aborting it also cancels its child requests.
 pub fn spawn_scheduler(
-    client: Arc<Client>,
+    // One client per node index; shared mode repeats the same client.
+    clients: Vec<Arc<Client>>,
     nodes: Vec<String>,
     ring: SharedRing,
     target_rps: Arc<AtomicUsize>,
@@ -1460,7 +1560,8 @@ pub fn spawn_scheduler(
                         }
                         let primary = placement.primary;
                         let read = stats.begin_admitted_read(primary);
-                        let client = client.clone();
+                        let client = clients[primary].clone();
+                        let backup_client = clients[placement.backup].clone();
                         let stats = stats.clone();
                         let db = access.db.clone();
                         let l1 = nodes[primary].clone();
@@ -1482,6 +1583,8 @@ pub fn spawn_scheduler(
                             stats.record_start_delay(started.saturating_duration_since(now));
                             let path = HttpReadPath {
                                 client: &client,
+                                backup_client: &backup_client,
+                                primary,
                                 cache_timeout,
                                 db: &db,
                                 stats: &stats,

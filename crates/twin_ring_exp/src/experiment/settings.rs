@@ -43,6 +43,30 @@ impl FromStr for KeyDistribution {
     }
 }
 
+/// How the runner holds HTTP connections to the cache nodes. `Shared` is the
+/// original single `reqwest::Client` (one connection pool and one pool lock
+/// for all nodes). `PerNode` gives each cache node its own client, so one
+/// node's pool cannot block requests to another. Routing, timeouts and
+/// failover are identical in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HttpClientMode {
+    Shared,
+    PerNode,
+}
+
+impl FromStr for HttpClientMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim() {
+            "shared" => Ok(Self::Shared),
+            "per-node" => Ok(Self::PerNode),
+            _ => Err("expected shared or per-node".to_string()),
+        }
+    }
+}
+
 /// All tunable parameters for one experiment run.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ExperimentSettings {
@@ -120,6 +144,8 @@ pub struct ExperimentSettings {
     /// Fail open: a cache lookup that times out counts as a miss and the
     /// client reads the database, instead of failing the read.
     pub cache_timeout_as_miss: bool,
+    /// One HTTP client for all cache nodes (default) or one per node.
+    pub http_client: HttpClientMode,
     /// Deadline for every request to a cache node (lookup, backup, fill,
     /// lease release). Short, like real look-aside clients: the database is
     /// the fallback. Database reads keep `db_timeout_ms`.
@@ -226,6 +252,7 @@ impl ExperimentSettings {
             db_sessions: setting(&read, "TR_DB_SESSIONS", 3usize)?,
             lease_wait_ms: setting(&read, "TR_LEASE_WAIT_MS", 10u64)?,
             cache_timeout_as_miss: setting(&read, "TR_CACHE_TIMEOUT_AS_MISS", true)?,
+            http_client: setting(&read, "TR_HTTP_CLIENT", HttpClientMode::Shared)?,
             cache_timeout_ms: setting(&read, "TR_CACHE_TIMEOUT_MS", 10u64)?,
             baseline_offered_rps_tolerance: setting(
                 &read,
