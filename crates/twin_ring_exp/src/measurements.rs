@@ -4,7 +4,7 @@
 //! only the client reads the database. Rates use measured elapsed time.
 
 use crate::experiment::topology::CONTROL_API;
-use crate::experiment::workload::{ClientSample, RequestWindow, SELECT_VALUE, WorkloadStats};
+use crate::experiment::workload::{ClientSample, DbQuery, RequestWindow, WorkloadStats};
 use anyhow::Result;
 use reqwest::Client;
 use scylla::prepared_statement::PreparedStatement;
@@ -370,6 +370,8 @@ pub struct StatsPoller {
     client: Client,
     workload: Arc<WorkloadStats>,
     cassandra_endpoint: String,
+    /// The sentinel probe runs the client's own database read.
+    db_query: DbQuery,
 }
 
 impl StatsPoller {
@@ -379,6 +381,7 @@ impl StatsPoller {
         interval_secs: u64,
         workload: Arc<WorkloadStats>,
         cassandra_endpoint: String,
+        db_query: DbQuery,
     ) -> Result<Self> {
         anyhow::ensure!(
             nodes.len() == metrics_nodes.len(),
@@ -390,6 +393,7 @@ impl StatsPoller {
             interval_secs,
             workload,
             cassandra_endpoint,
+            db_query,
             client: Client::builder()
                 .timeout(Duration::from_secs(
                     interval_secs.saturating_sub(1).clamp(2, 4),
@@ -416,7 +420,7 @@ impl StatsPoller {
             .build()
             .await
         {
-            Ok(session) => match session.prepare(SELECT_VALUE).await {
+            Ok(session) => match session.prepare(self.db_query.cql()).await {
                 Ok(select) => Some((session, select)),
                 Err(_) => None,
             },
@@ -433,7 +437,7 @@ impl StatsPoller {
                     }
                 )),
                 cassandra_pressure_probe(http),
-                cassandra_sentinel_probe(sentinel_session.as_ref()),
+                cassandra_sentinel_probe(sentinel_session.as_ref(), self.db_query),
             );
             let now = tokio::time::Instant::now();
             let timestamp_ms = unix_ms();
@@ -536,6 +540,7 @@ struct CassandraPressureResponse {
 
 async fn cassandra_sentinel_probe(
     session: Option<&(Session, PreparedStatement)>,
+    query: DbQuery,
 ) -> CassandraSentinelProbe {
     let Some((session, select)) = session else {
         return CassandraSentinelProbe {
@@ -547,7 +552,7 @@ async fn cassandra_sentinel_probe(
     let started = Instant::now();
     let result = tokio::time::timeout(
         Duration::from_millis(120),
-        session.execute(select, ("key0",)),
+        session.execute(select, ("key0", query.limit())),
     )
     .await;
     CassandraSentinelProbe {

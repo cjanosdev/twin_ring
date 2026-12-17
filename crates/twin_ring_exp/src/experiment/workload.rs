@@ -339,14 +339,50 @@ fn failed_outcome(value: &DbRead) -> RequestOutcome {
     }
 }
 
-/// The client's Cassandra read statement. Prepared once per session, as a
-/// real application does: `Session::query` with a bound value would send a
-/// PREPARE before every EXECUTE, doubling Cassandra's requests per read.
-pub const SELECT_VALUE: &str = "SELECT value FROM kvstore.kv WHERE key = ?";
+/// What one database read fetches; the cache stores its result as one value.
+///
+/// `rows_per_read == 0`: the single row of `kvstore.kv` (the original dataset).
+/// `rows_per_read == N`: the first N rows of the key's partition in
+/// `kvstore.kv_rows`, joined in order: an expensive query whose result is
+/// worth caching. N sets how much work a cache miss costs Cassandra.
+///
+/// The statement is prepared once per session, as a real application does:
+/// `Session::query` with bound values sends a PREPARE before every EXECUTE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbQuery {
+    pub rows_per_read: u32,
+}
+
+impl DbQuery {
+    pub fn cql(self) -> &'static str {
+        if self.rows_per_read == 0 {
+            "SELECT value FROM kvstore.kv WHERE key = ? LIMIT ?"
+        } else {
+            "SELECT value FROM kvstore.kv_rows WHERE key = ? LIMIT ?"
+        }
+    }
+
+    /// The bound LIMIT: 1 for the single-row table.
+    pub fn limit(self) -> i32 {
+        i32::try_from(self.rows_per_read.max(1)).unwrap_or(i32::MAX)
+    }
+}
+
+/// Join a read's rows into the one value the cache stores. `None` when the
+/// key has no rows.
+pub fn joined_value(rows: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut rows = rows.into_iter();
+    let mut value = rows.next()?;
+    for row in rows {
+        value.push_str(&row);
+    }
+    Some(value)
+}
 
 /// The client's Cassandra connections. Requests rotate across sessions.
 pub struct DbReader {
     sessions: Vec<(Session, PreparedStatement)>,
+    query: DbQuery,
     next: AtomicUsize,
 }
 
@@ -355,6 +391,7 @@ impl DbReader {
         endpoint: &str,
         sessions: usize,
         timeout: Duration,
+        query: DbQuery,
     ) -> anyhow::Result<Self> {
         // The driver deadline sits just above Cassandra's own 100 ms read
         // timeout, so an overloaded Cassandra surfaces as an error here.
@@ -368,11 +405,12 @@ impl DbReader {
                 .default_execution_profile_handle(profile.clone().into_handle())
                 .build()
                 .await?;
-            let select = session.prepare(SELECT_VALUE).await?;
+            let select = session.prepare(query.cql()).await?;
             connected.push((session, select));
         }
         Ok(Self {
             sessions: connected,
+            query,
             next: AtomicUsize::new(0),
         })
     }
@@ -382,12 +420,20 @@ impl DbReader {
     async fn read(&self, key: &str) -> (DbRead, bool) {
         let (session, select) =
             &self.sessions[self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len()];
-        match session.execute(select, (key,)).await {
+        match session.execute(select, (key, self.query.limit())).await {
             Err(QueryError::RequestTimeout(_)) => (DbRead::Error, true),
             Err(_) => (DbRead::Error, false),
-            Ok(rows) => match rows.maybe_first_row_typed::<(String,)>() {
-                Ok(Some((value,))) => (DbRead::Found(value), false),
-                Ok(None) => (DbRead::NotFound, false),
+            Ok(result) => match result.rows_typed::<(String,)>() {
+                Ok(rows) => match rows
+                    .map(|row| row.map(|(value,)| value))
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(values) => match joined_value(values) {
+                        Some(value) => (DbRead::Found(value), false),
+                        None => (DbRead::NotFound, false),
+                    },
+                    Err(_) => (DbRead::Error, false),
+                },
                 Err(_) => (DbRead::Error, false),
             },
         }

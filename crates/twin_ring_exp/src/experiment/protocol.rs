@@ -20,7 +20,7 @@ use super::scenario::Scenario;
 use super::settings::{ExperimentSettings, HttpClientMode};
 use super::topology::{METRICS_NODES, NODES};
 use super::workload::{
-    DbReader, ReadAccess, RunnerLagLimits, WorkloadStats, shared_ring, spawn_scheduler,
+    DbQuery, DbReader, ReadAccess, RunnerLagLimits, WorkloadStats, shared_ring, spawn_scheduler,
 };
 use crate::measurements::{MeasurementRound, MetricsWriter, StatsPoller};
 use twin_ring_core::experiment_path::results_path_prefix;
@@ -258,6 +258,9 @@ async fn run_protocol(
             &cfg.cassandra_endpoint,
             cfg.db_sessions,
             Duration::from_millis(cfg.db_timeout_ms),
+            DbQuery {
+                rows_per_read: cfg.db_rows_per_read,
+            },
         )
         .await
         .with_context(|| format!("cannot connect to Cassandra at {}", cfg.cassandra_endpoint))?,
@@ -313,6 +316,9 @@ async fn run_protocol(
         cfg.poll_interval_secs,
         workload.clone(),
         cfg.cassandra_endpoint.clone(),
+        DbQuery {
+            rows_per_read: cfg.db_rows_per_read,
+        },
     )?;
     tasks
         .handles

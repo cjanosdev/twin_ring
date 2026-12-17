@@ -138,6 +138,10 @@ pub struct ExperimentSettings {
     /// Independent client database sessions, matching the three former
     /// node sessions and the `baseline_no_cache` calibration.
     pub db_sessions: usize,
+    /// Rows one database read fetches (`workload::DbQuery`): 0 reads the
+    /// single-row `kvstore.kv`; N reads N rows of the key's `kvstore.kv_rows`
+    /// partition. Sets how expensive a cache miss is for Cassandra.
+    pub db_rows_per_read: u32,
     /// Pause before re-checking the cache when another client holds the
     /// key's fill lease (leased and combined).
     pub lease_wait_ms: u64,
@@ -250,6 +254,7 @@ impl ExperimentSettings {
                 .unwrap_or_else(|| "127.0.0.1:9042".to_string()),
             db_timeout_ms: setting(&read, "TR_DB_TIMEOUT_MS", 120u64)?,
             db_sessions: setting(&read, "TR_DB_SESSIONS", 3usize)?,
+            db_rows_per_read: setting(&read, "TR_DB_ROWS_PER_READ", 0u32)?,
             lease_wait_ms: setting(&read, "TR_LEASE_WAIT_MS", 10u64)?,
             cache_timeout_as_miss: setting(&read, "TR_CACHE_TIMEOUT_AS_MISS", true)?,
             http_client: setting(&read, "TR_HTTP_CLIENT", HttpClientMode::Shared)?,

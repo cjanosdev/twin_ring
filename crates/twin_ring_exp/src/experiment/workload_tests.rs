@@ -697,3 +697,20 @@ fn l1_attempts_are_counted_per_node_by_how_they_ended() {
     assert_eq!(sample.by_primary[0].l1_other_errors, 1);
     assert_eq!(sample.total.l1_attempts, 5);
 }
+
+#[test]
+fn a_database_read_fetches_the_configured_rows_and_joins_them() {
+    let single = DbQuery { rows_per_read: 0 };
+    assert_eq!(single.cql(), "SELECT value FROM kvstore.kv WHERE key = ? LIMIT ?");
+    assert_eq!(single.limit(), 1);
+    let wide = DbQuery { rows_per_read: 20 };
+    assert_eq!(wide.cql(), "SELECT value FROM kvstore.kv_rows WHERE key = ? LIMIT ?");
+    assert_eq!(wide.limit(), 20);
+
+    assert_eq!(joined_value(Vec::<String>::new()), None);
+    assert_eq!(joined_value(vec!["ab".to_string()]), Some("ab".to_string()));
+    assert_eq!(
+        joined_value(vec!["ab".to_string(), "cd".to_string(), "e".to_string()]),
+        Some("abcde".to_string())
+    );
+}

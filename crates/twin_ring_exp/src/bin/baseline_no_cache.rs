@@ -9,7 +9,7 @@ use hdrhistogram::Histogram;
 use scylla::execution_profile::ExecutionProfile;
 use scylla::prepared_statement::PreparedStatement;
 use scylla::{Session, SessionBuilder};
-use twin_ring_exp::experiment::workload::SELECT_VALUE;
+use twin_ring_exp::experiment::workload::DbQuery;
 use serde::Serialize;
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +50,10 @@ struct Args {
     max_in_flight: usize,
     #[arg(long, default_value_t = 100_000)]
     key_space: u32,
+    /// Rows per read, as TR_DB_ROWS_PER_READ in experiments: 0 reads the
+    /// single-row kvstore.kv; N reads N rows of the key's kvstore.kv_rows.
+    #[arg(long, default_value_t = 0)]
+    rows_per_read: u32,
 }
 
 struct StepStats {
@@ -137,6 +141,7 @@ struct Report {
     protocol: &'static str,
     cassandra_endpoint: String,
     key_space: u32,
+    rows_per_read: u32,
     driver_timeout_ms: u64,
     sessions: usize,
     max_p99_ms: u64,
@@ -165,6 +170,7 @@ impl ArrivalPacer {
 
 async fn run_rate(
     sessions: Vec<Arc<(Session, PreparedStatement)>>,
+    limit: i32,
     rate: usize,
     duration: Duration,
     max_in_flight: usize,
@@ -202,7 +208,7 @@ async fn run_rate(
             reads.spawn(async move {
                 let began = Instant::now();
                 let (session, select) = &*session;
-                let success = session.execute(select, (key,)).await.is_ok();
+                let success = session.execute(select, (key, limit)).await.is_ok();
                 stats.record(began.elapsed(), success);
                 drop(permit);
             });
@@ -244,6 +250,10 @@ async fn main() -> Result<()> {
         .request_timeout(Some(Duration::from_millis(args.request_timeout_ms)))
         .build();
     println!("Connecting directly to Cassandra at {endpoint}…");
+    let query = DbQuery {
+        rows_per_read: args.rows_per_read,
+    };
+    println!("Each read: {} (LIMIT {})", query.cql(), query.limit());
     let mut sessions = Vec::with_capacity(args.sessions);
     for _ in 0..args.sessions {
         let session = SessionBuilder::new()
@@ -252,7 +262,7 @@ async fn main() -> Result<()> {
             .build()
             .await?;
         // Prepared once per session, the same read path as the experiment client.
-        let select = session.prepare(SELECT_VALUE).await?;
+        let select = session.prepare(query.cql()).await?;
         sessions.push(Arc::new((session, select)));
     }
 
@@ -284,6 +294,7 @@ async fn main() -> Result<()> {
         println!("\n{rate}/s: settling for {}s…", args.warmup_secs);
         run_rate(
             sessions.clone(),
+            query.limit(),
             rate,
             Duration::from_secs(args.warmup_secs),
             args.max_in_flight,
@@ -293,6 +304,7 @@ async fn main() -> Result<()> {
         println!("{rate}/s: measuring for {}s…", args.measure_secs);
         let mut step = run_rate(
             sessions.clone(),
+            query.limit(),
             rate,
             Duration::from_secs(args.measure_secs),
             args.max_in_flight,
@@ -328,6 +340,7 @@ async fn main() -> Result<()> {
         protocol: "fixed_arrival_rate_no_cache_v1",
         cassandra_endpoint: endpoint,
         key_space: args.key_space,
+        rows_per_read: args.rows_per_read,
         driver_timeout_ms: args.request_timeout_ms,
         sessions: args.sessions,
         max_p99_ms: args.max_p99_ms,
