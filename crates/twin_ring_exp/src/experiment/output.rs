@@ -97,9 +97,11 @@ pub fn print_window(w: &MeasurementRound) {
         .rss_bytes
         .map_or_else(|| "unobserved".into(), |v| format!("{}MB", v / (1024 * 1024)));
     println!(
-        "  [{}] offered_rps={offered:.0} admitted_rps={admitted:.0} successful_rps={goodput:.0} client_success_p95={success_latency} runner_lag_p99={runner_lag} runner_rss={runner_rss} client_completed_p95={completed_latency} db_reads_rps={db_reads_per_sec:.0} (after_miss={db_after_miss_per_sec:.0} failover={db_after_failover_per_sec:.0}) db_errors={} backup_hits={} lease_waits={} cache_timeouts={} cache_fills_rps={fills_per_sec:.0} active_cache={active_requests} oldest_cache={oldest_request} active_db={active_db_calls} oldest_db={oldest_db_call} request_errors={} shed={} in_flight={} missing_nodes={} cassandra_sentinel={}{}{}",
+        "  [{}] offered_rps={offered:.0} admitted_rps={admitted:.0} successful_rps={goodput:.0} client_success_p95={success_latency} runner_lag_p99={runner_lag} runner_rss={runner_rss} client_completed_p95={completed_latency} db_reads_rps={db_reads_per_sec:.0} (after_miss={db_after_miss_per_sec:.0} failover={db_after_failover_per_sec:.0}) db_errors={} db_busy={} db_outstanding={} backup_hits={} lease_waits={} cache_timeouts={} cache_fills_rps={fills_per_sec:.0} active_cache={active_requests} oldest_cache={oldest_request} active_db={active_db_calls} oldest_db={oldest_db_call} request_errors={} shed={} in_flight={} missing_nodes={} cassandra_sentinel={}{}{}",
         w.phase,
         client.db_errors,
+        runner.db_busy,
+        runner.db_outstanding_max,
         client.backup_hits,
         client.lease_waits,
         client.cache_timeouts,
@@ -148,6 +150,8 @@ pub(super) fn runner_health(
         "max_rss_bytes": runners().filter_map(|r| r.rss_bytes).max(),
         "max_unjoined_tasks": runners().map(|r| r.unjoined_tasks).max(),
         "db_client_timeouts": runners().map(|r| r.db_client_timeouts).sum::<u64>(),
+        "db_busy": runners().map(|r| r.db_busy).sum::<u64>(),
+        "max_db_outstanding": runners().map(|r| r.db_outstanding_max).max(),
     })
 }
 

@@ -20,7 +20,7 @@ use super::scenario::Scenario;
 use super::settings::{ExperimentSettings, HttpClientMode};
 use super::topology::{METRICS_NODES, NODES};
 use super::workload::{
-    DbQuery, DbReader, ReadAccess, RunnerLagLimits, WorkloadStats, shared_ring, spawn_scheduler,
+    DbOutstandingLimit, DbQuery, DbReader, ReadAccess, RunnerLagLimits, WorkloadStats, shared_ring, spawn_scheduler,
 };
 use crate::measurements::{MeasurementRound, MetricsWriter, StatsPoller};
 use twin_ring_core::experiment_path::results_path_prefix;
@@ -260,6 +260,10 @@ async fn run_protocol(
             Duration::from_millis(cfg.db_timeout_ms),
             DbQuery {
                 rows_per_read: cfg.db_rows_per_read,
+            },
+            DbOutstandingLimit {
+                per_session: cfg.db_max_outstanding_per_session,
+                orphan_timeout: Duration::from_millis(cfg.db_orphan_timeout_ms),
             },
         )
         .await

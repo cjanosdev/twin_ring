@@ -714,3 +714,31 @@ fn a_database_read_fetches_the_configured_rows_and_joins_them() {
         Some("abcde".to_string())
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_request_keeps_its_slot_until_it_finishes() {
+    let slots = Arc::new(Semaphore::new(1));
+    let timeout = Duration::from_millis(120);
+
+    // A request that answers after 500 ms: the caller gives up at 120 ms.
+    let slow = bounded_request(&slots, timeout, async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        "late"
+    })
+    .await;
+    assert_eq!(slow, Bounded::TimedOut);
+    // Its slot is still taken: the next request is not sent.
+    assert_eq!(slots.available_permits(), 0);
+    assert_eq!(bounded_request(&slots, timeout, async { "x" }).await, Bounded::Busy);
+
+    // Once the abandoned request finishes, the slot is free again.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(slots.available_permits(), 1);
+    assert_eq!(
+        bounded_request(&slots, timeout, async { "fast" }).await,
+        Bounded::Answered("fast")
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(slots.available_permits(), 1);
+}

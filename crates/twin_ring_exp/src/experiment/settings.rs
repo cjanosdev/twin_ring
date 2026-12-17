@@ -142,6 +142,12 @@ pub struct ExperimentSettings {
     /// single-row `kvstore.kv`; N reads N rows of the key's `kvstore.kv_rows`
     /// partition. Sets how expensive a cache miss is for Cassandra.
     pub db_rows_per_read: u32,
+    /// Reads one client database session may have outstanding at Cassandra
+    /// (`workload::DbOutstandingLimit`). 0 = unlimited, the driver's own
+    /// behaviour. A read the client stopped waiting for keeps its slot until
+    /// Cassandra answers or `db_orphan_timeout_ms` passes.
+    pub db_max_outstanding_per_session: usize,
+    pub db_orphan_timeout_ms: u64,
     /// Pause before re-checking the cache when another client holds the
     /// key's fill lease (leased and combined).
     pub lease_wait_ms: u64,
@@ -255,6 +261,12 @@ impl ExperimentSettings {
             db_timeout_ms: setting(&read, "TR_DB_TIMEOUT_MS", 120u64)?,
             db_sessions: setting(&read, "TR_DB_SESSIONS", 3usize)?,
             db_rows_per_read: setting(&read, "TR_DB_ROWS_PER_READ", 0u32)?,
+            db_max_outstanding_per_session: setting(
+                &read,
+                "TR_DB_MAX_OUTSTANDING_PER_SESSION",
+                0usize,
+            )?,
+            db_orphan_timeout_ms: setting(&read, "TR_DB_ORPHAN_TIMEOUT_MS", 10_000u64)?,
             lease_wait_ms: setting(&read, "TR_LEASE_WAIT_MS", 10u64)?,
             cache_timeout_as_miss: setting(&read, "TR_CACHE_TIMEOUT_AS_MISS", true)?,
             http_client: setting(&read, "TR_HTTP_CLIENT", HttpClientMode::Shared)?,
@@ -327,6 +339,10 @@ impl ExperimentSettings {
             "TR_RECOVERY_LATENCY_FLOOR_US must be positive"
         );
         ensure!(self.key_space > 0, "TR_KEY_SPACE must be greater than zero");
+        ensure!(
+            self.db_orphan_timeout_ms >= self.db_timeout_ms,
+            "TR_DB_ORPHAN_TIMEOUT_MS must be at least TR_DB_TIMEOUT_MS"
+        );
         ensure!(
             self.zipf_exponent.is_finite() && self.zipf_exponent > 1.0,
             "TR_ZIPF_EXPONENT must be finite and greater than 1"

@@ -379,10 +379,46 @@ pub fn joined_value(rows: impl IntoIterator<Item = String>) -> Option<String> {
     Some(value)
 }
 
+/// How a database read failed, beyond its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DbFailure {
+    None,
+    /// The client stopped waiting (120 ms); Cassandra may still be working on it.
+    Timeout,
+    /// Every outstanding-request slot of the session was in use, so the read
+    /// was not sent (like a real driver's "busy" error).
+    Busy,
+}
+
+/// How many reads one session may have outstanding at Cassandra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbOutstandingLimit {
+    /// 0: unlimited (the driver's own behaviour, as before).
+    pub per_session: usize,
+    /// How long an abandoned read may keep its slot while waiting for
+    /// Cassandra's answer. Bounds the slot's life if an answer never comes.
+    pub orphan_timeout: Duration,
+}
+
+struct DbSession {
+    session: Arc<Session>,
+    select: PreparedStatement,
+    /// `Some` when outstanding reads are limited.
+    slots: Option<Arc<Semaphore>>,
+}
+
 /// The client's Cassandra connections. Requests rotate across sessions.
+///
+/// With a limit, each session lets at most `per_session` reads be outstanding
+/// at Cassandra, as real drivers do (the DataStax Java driver allows 1,024
+/// per connection). A read that the client stops waiting for keeps its slot
+/// until Cassandra answers it, so Cassandra never holds more than the limit
+/// from this client, however long it falls behind.
 pub struct DbReader {
-    sessions: Vec<(Session, PreparedStatement)>,
+    sessions: Vec<DbSession>,
     query: DbQuery,
+    timeout: Duration,
+    limit: DbOutstandingLimit,
     next: AtomicUsize,
 }
 
@@ -392,11 +428,19 @@ impl DbReader {
         sessions: usize,
         timeout: Duration,
         query: DbQuery,
+        limit: DbOutstandingLimit,
     ) -> anyhow::Result<Self> {
-        // The driver deadline sits just above Cassandra's own 100 ms read
-        // timeout, so an overloaded Cassandra surfaces as an error here.
+        // Unlimited: the driver deadline is the client's own (120 ms, just
+        // above Cassandra's 100 ms read timeout in the original setup).
+        // Limited: the client waits `timeout` itself, and the driver keeps
+        // the request until Cassandra answers or `orphan_timeout` passes.
+        let driver_timeout = if limit.per_session == 0 {
+            timeout
+        } else {
+            limit.orphan_timeout
+        };
         let profile = ExecutionProfile::builder()
-            .request_timeout(Some(timeout))
+            .request_timeout(Some(driver_timeout))
             .build();
         let mut connected = Vec::with_capacity(sessions);
         for _ in 0..sessions {
@@ -406,37 +450,111 @@ impl DbReader {
                 .build()
                 .await?;
             let select = session.prepare(query.cql()).await?;
-            connected.push((session, select));
+            connected.push(DbSession {
+                session: Arc::new(session),
+                select,
+                slots: (limit.per_session > 0)
+                    .then(|| Arc::new(Semaphore::new(limit.per_session))),
+            });
         }
         Ok(Self {
             sessions: connected,
             query,
+            timeout,
+            limit,
             next: AtomicUsize::new(0),
         })
     }
 
-    /// Read one key. The flag is true when the driver gave up waiting
-    /// (client-side timeout): Cassandra may still be working on that query.
-    async fn read(&self, key: &str) -> (DbRead, bool) {
-        let (session, select) =
-            &self.sessions[self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len()];
-        match session.execute(select, (key, self.query.limit())).await {
-            Err(QueryError::RequestTimeout(_)) => (DbRead::Error, true),
-            Err(_) => (DbRead::Error, false),
-            Ok(result) => match result.rows_typed::<(String,)>() {
-                Ok(rows) => match rows
-                    .map(|row| row.map(|(value,)| value))
-                    .collect::<Result<Vec<_>, _>>()
-                {
-                    Ok(values) => match joined_value(values) {
-                        Some(value) => (DbRead::Found(value), false),
-                        None => (DbRead::NotFound, false),
-                    },
-                    Err(_) => (DbRead::Error, false),
-                },
-                Err(_) => (DbRead::Error, false),
-            },
+    /// Reads outstanding at Cassandra right now (0 when unlimited).
+    pub fn outstanding(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter_map(|s| s.slots.as_ref())
+            .map(|slots| self.limit.per_session - slots.available_permits())
+            .sum()
+    }
+
+    /// Read one key.
+    async fn read(&self, key: &str) -> (DbRead, DbFailure) {
+        let db = &self.sessions[self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len()];
+        let Some(slots) = &db.slots else {
+            return read_outcome(db.session.execute(&db.select, (key, self.query.limit())).await);
+        };
+        let (session, select, key, rows) = (
+            Arc::clone(&db.session),
+            db.select.clone(),
+            key.to_owned(),
+            self.query.limit(),
+        );
+        let request = async move { session.execute(&select, (key, rows)).await };
+        match bounded_request(slots, self.timeout, request).await {
+            Bounded::Busy => (DbRead::Error, DbFailure::Busy),
+            Bounded::TimedOut => (DbRead::Error, DbFailure::Timeout),
+            Bounded::Answered(result) => read_outcome(result),
         }
+    }
+}
+
+/// What happened to a request sent under an outstanding-request limit.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Bounded<T> {
+    /// Every slot was in use; the request was not sent.
+    Busy,
+    /// The caller stopped waiting. The request still holds its slot until
+    /// it finishes.
+    TimedOut,
+    Answered(T),
+}
+
+/// Send `request` if a slot is free, and wait for it up to `timeout`.
+/// The slot is released only when the request itself finishes, so requests
+/// the caller abandoned still count against the limit.
+pub(super) async fn bounded_request<T, F>(
+    slots: &Arc<Semaphore>,
+    timeout: Duration,
+    request: F,
+) -> Bounded<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+        return Bounded::Busy;
+    };
+    let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let answer = request.await;
+        drop(slot);
+        let _ = answer_tx.send(answer);
+    });
+    match tokio::time::timeout(timeout, answer_rx).await {
+        Ok(Ok(answer)) => Bounded::Answered(answer),
+        // Timed out, or (never in practice) the task ended without answering.
+        _ => Bounded::TimedOut,
+    }
+}
+
+/// Turn the driver's answer into a read result.
+fn read_outcome(
+    result: Result<scylla::QueryResult, QueryError>,
+) -> (DbRead, DbFailure) {
+    match result {
+        Err(QueryError::RequestTimeout(_)) => (DbRead::Error, DbFailure::Timeout),
+        Err(_) => (DbRead::Error, DbFailure::None),
+        Ok(result) => match result.rows_typed::<(String,)>() {
+            Ok(rows) => match rows
+                .map(|row| row.map(|(value,)| value))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(values) => match joined_value(values) {
+                    Some(value) => (DbRead::Found(value), DbFailure::None),
+                    None => (DbRead::NotFound, DbFailure::None),
+                },
+                Err(_) => (DbRead::Error, DbFailure::None),
+            },
+            Err(_) => (DbRead::Error, DbFailure::None),
+        },
     }
 }
 
@@ -515,10 +633,15 @@ impl ReadPath for HttpReadPath<'_> {
     async fn read_db(&self) -> (DbRead, Duration) {
         let _active = self.stats.begin_db_call();
         let started = tokio::time::Instant::now();
-        let (value, client_timeout) = self.db.read(self.key).await;
-        if client_timeout {
-            self.stats.db_client_timeouts.fetch_add(1, Ordering::Relaxed);
-        }
+        let (value, failure) = self.db.read(self.key).await;
+        match failure {
+            DbFailure::Timeout => self.stats.db_client_timeouts.fetch_add(1, Ordering::Relaxed),
+            DbFailure::Busy => self.stats.db_busy.fetch_add(1, Ordering::Relaxed),
+            DbFailure::None => 0,
+        };
+        self.stats
+            .db_outstanding_max
+            .fetch_max(self.db.outstanding(), Ordering::Relaxed);
         (value, started.elapsed())
     }
 
@@ -910,6 +1033,13 @@ pub struct RunnerWindow {
     /// Database reads the driver gave up on (120 ms); Cassandra may still be
     /// working on them, and the driver keeps tracking them until it answers.
     pub db_client_timeouts: u64,
+    /// Database reads not sent because the session's outstanding limit was
+    /// full (`TR_DB_MAX_OUTSTANDING_PER_SESSION`); they count as DB errors.
+    #[serde(default)]
+    pub db_busy: u64,
+    /// Most reads outstanding at Cassandra seen in the window, all sessions.
+    #[serde(default)]
+    pub db_outstanding_max: usize,
 }
 
 impl RunnerWindow {
@@ -1012,6 +1142,8 @@ pub struct WorkloadStats {
     tick_late_max_us: AtomicU64,
     unjoined_tasks: AtomicUsize,
     db_client_timeouts: AtomicU64,
+    db_busy: AtomicU64,
+    db_outstanding_max: AtomicUsize,
 }
 
 /// Removes one running database read from `WorkloadStats` when dropped.
@@ -1046,6 +1178,8 @@ impl WorkloadStats {
             tick_late_max_us: AtomicU64::new(0),
             unjoined_tasks: AtomicUsize::new(0),
             db_client_timeouts: AtomicU64::new(0),
+            db_busy: AtomicU64::new(0),
+            db_outstanding_max: AtomicUsize::new(0),
         })
     }
 
@@ -1079,6 +1213,8 @@ impl WorkloadStats {
             rss_bytes: process_rss_bytes(),
             unjoined_tasks: self.unjoined_tasks.load(Ordering::Relaxed),
             db_client_timeouts: self.db_client_timeouts.swap(0, Ordering::Relaxed),
+            db_busy: self.db_busy.swap(0, Ordering::Relaxed),
+            db_outstanding_max: self.db_outstanding_max.swap(0, Ordering::Relaxed),
         };
         window.evaluate(self.lag_limits);
         window
